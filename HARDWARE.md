@@ -54,6 +54,54 @@ cargo build --release --bin pin_probe
 Flash it the same way as the main firmware (see below), reset the board, and match relay clicks
 to the log's `GPIO n -> HIGH`/`LOW` lines. A relay that turns on during HIGH is active-high.
 
+## Mains wiring
+
+Each relay switches the live side of its own load. Live reaches COM through an external wire, and
+the load is on NO, so it stays off while the relay is off or the board has no power.
+
+![Wiring diagram: mains live to the AC input and both COM terminals, each NO to its load, neutral to the AC input and both loads, earth to the loads only](ESP32-X2-relay%20wiring.jpeg)
+
+The image shows the relays off and draws the terminals in schematic order, which may differ from the
+board. The same connections as text:
+
+```text
+Mains 220 V AC                ESP32_Relay_AC_X2                     Loads
+(breaker + RCD)
+
+L ───┬───────────────────── AC input L
+     ├───────────────────── Relay 1 COM ╌ GPIO16 ╌ Relay 1 NO ──── Load 1 L
+     └───────────────────── Relay 2 COM ╌ GPIO17 ╌ Relay 2 NO ──── Load 2 L
+
+N ───┬───────────────────── AC input N
+     ├──────────────────────────────────────────────────────────── Load 1 N
+     └──────────────────────────────────────────────────────────── Load 2 N
+
+PE ──┬──────────────────────────────────────────────────────────── Load 1 earth
+     └──────────────────────────────────────────────────────────── Load 2 earth
+
+Relay 1 NC, Relay 2 NC: leave empty
+```
+
+`╌ GPIO ╌` marks the relay contact that the GPIO closes when it goes high. It isn't a wire.
+
+⚠️ This is mains wiring, so have a qualified electrician install or check it. Each relay is marked
+10 A at 250 VAC. Switch motors, pumps and compressors through a contactor, because of their
+start-up current. Use an external breaker sized for the wire, and mount the board in a closed,
+non-conductive enclosure.
+
+This diagram hasn't been tested with mains connected. No source gives the COM/NO/NC terminal order
+or the AC input's L/N labels for this board, or says whether the contacts are isolated from the AC
+input. Check them with a multimeter, with nothing connected to the AC input or relay terminals:
+
+1. With the board unpowered, test continuity between one relay's three terminals. The pair that
+   beeps is COM and NC, and the third is NO.
+2. Power the board from 5 V on the header and send `on` to that relay. COM now beeps with NO, so
+   the terminal that beeped in both tests is COM.
+3. Note which relay clicks for `esp32/relay/1`.
+4. Remove the 5 V supply. Test from each relay terminal to both AC input terminals, and between the
+   two relays. If anything beeps, stop: the contacts aren't isolated and this diagram doesn't apply.
+5. Follow any L/N marks at the AC input. If there are none, ask the electrician how to connect it.
+
 ## Programming / flashing
 
 The 6-pin header carries GND, 5V, TX, RX, GND and IO0 (per fernandorpardo/ESP32-X2-relay). ESPHome
