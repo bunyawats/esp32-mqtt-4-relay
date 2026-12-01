@@ -85,7 +85,8 @@ mosquitto_pub -h your-broker-host.local -t esp32/relay/1 -m toggle
 ```
 
 Watch status. It's published after every command or rejection, on each (re)subscribe to the
-broker, and every 30s as a heartbeat:
+broker, and every 30s as a heartbeat. Status is retained (except rejections), so a new subscriber
+sees the current state immediately:
 
 ```bash
 mosquitto_sub -h your-broker-host.local -t esp32/relay_status
@@ -101,6 +102,14 @@ mosquitto_sub -h your-broker-host.local -t esp32/relay_status
 `heartbeat`, `connected`, and `rejected_invalid_relay`). Reasons are `switch_on`, `switch_off`,
 `switch_toggle`, `connected`, `heartbeat`, `rejected_invalid_relay` (a topic like
 `esp32/relay/3`), and `rejected_invalid_command` (a payload other than `on|off|toggle`).
+
+Availability is on its own retained topic, `esp32/relay_online` (`topic_availability`): the
+device publishes `online` each time it connects, and `offline` is its MQTT Last Will, which the
+broker publishes when the device drops off. With a 15 s keepalive that takes about 22 s.
+
+```bash
+mosquitto_sub -h your-broker-host.local -t esp32/relay_online -v
+```
 
 ### Testing on the board
 
@@ -143,5 +152,3 @@ done
 - WiFi and MQTT credentials are embedded in the firmware binary. For stronger isolation, move to
   NVS-based provisioning.
 - Relay state is not persisted: after a power cycle all relays are off.
-- Consider a retained status message and an MQTT Last Will so subscribers see the last state
-  immediately and learn when the device drops offline.

@@ -7,7 +7,9 @@ use std::time::Duration;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::gpio::{Output, PinDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
-use esp_idf_svc::mqtt::client::{EspMqttClient, EventPayload, MqttClientConfiguration, QoS};
+use esp_idf_svc::mqtt::client::{
+    EspMqttClient, EventPayload, LwtConfiguration, MqttClientConfiguration, QoS,
+};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 
@@ -26,6 +28,10 @@ pub struct Config {
     topic_relay_prefix: &'static str,
     #[default("esp32/relay_status")]
     topic_status: &'static str,
+    /// Retained "online"/"offline". "offline" is the Last Will, published by the broker when the
+    /// device drops off without disconnecting.
+    #[default("esp32/relay_online")]
+    topic_availability: &'static str,
 }
 
 // --- Firmware behavior constants ---
@@ -33,6 +39,11 @@ const RELAY_COUNT: usize = 2;
 /// The ESP32 X2 relay board drives each relay transistor directly (GPIO high = relay energized).
 const RELAY_ACTIVE_HIGH: bool = true;
 const HEARTBEAT_SECS: u64 = 30;
+/// The broker publishes the Last Will after 1.5x this without a packet, so a dead device shows as
+/// offline within about 22s (the ESP-IDF default of 120s would take up to 3 minutes).
+const MQTT_KEEP_ALIVE_SECS: u64 = 15;
+const AVAILABILITY_ONLINE: &str = "online";
+const AVAILABILITY_OFFLINE: &str = "offline";
 const SUBSCRIBE_RETRY_MS: u64 = 500;
 const WIFI_CHECK_SECS: u64 = 5;
 /// `connect()`/`wait_netif_up()` log errors with Debug formatting; the default pthread stack
@@ -94,6 +105,14 @@ fn main() -> anyhow::Result<()> {
     esp_idf_svc::log::EspLogger::initialize_default();
 
     let app_config = CONFIG;
+
+    // The device subscribes to "<prefix>/+", so its own publish topics must not be under it.
+    let relay_subtopic = format!("{}/", app_config.topic_relay_prefix);
+    for topic in [app_config.topic_status, app_config.topic_availability] {
+        if topic.starts_with(&relay_subtopic) {
+            anyhow::bail!("{topic} is under topic_relay_prefix; fix cfg.toml");
+        }
+    }
 
     if app_config.wifi_ssid.is_empty() {
         anyhow::bail!(
@@ -174,6 +193,13 @@ fn main() -> anyhow::Result<()> {
     // --- MQTT setup ---
     let mqtt_config = MqttClientConfiguration {
         client_id: Some(app_config.mqtt_client_id),
+        keep_alive_interval: Some(Duration::from_secs(MQTT_KEEP_ALIVE_SECS)),
+        lwt: Some(LwtConfiguration {
+            topic: app_config.topic_availability,
+            payload: AVAILABILITY_OFFLINE.as_bytes(),
+            qos: QoS::AtLeastOnce,
+            retain: true,
+        }),
         ..Default::default()
     };
 
@@ -243,8 +269,14 @@ fn main() -> anyhow::Result<()> {
     {
         let client = client.clone();
         let topic_status = app_config.topic_status;
+        let topic_availability = app_config.topic_availability;
         thread::spawn(move || {
             while let Ok(status) = status_rx.recv() {
+                // "connected" follows every (re)subscribe: announce availability first, replacing
+                // a retained "offline" Last Will from an earlier drop.
+                if status.reason == "connected" {
+                    publish_retained(&client, topic_availability, AVAILABILITY_ONLINE);
+                }
                 publish_status(&client, topic_status, &status);
             }
         });
@@ -356,12 +388,25 @@ fn publish_status(client: &Mutex<EspMqttClient<'_>>, topic_status: &str, status:
         r#"{{"relays":[{relays}],"relay":{relay},"reason":"{}"}}"#,
         status.reason
     );
+    // Retained, so a client that subscribes later gets the current state at once. Rejections
+    // aren't retained: a new subscriber shouldn't be shown an old error.
+    let retain = !status.reason.starts_with("rejected_");
     if let Err(e) =
         client
             .lock()
             .unwrap()
-            .publish(topic_status, QoS::AtLeastOnce, false, payload.as_bytes())
+            .publish(topic_status, QoS::AtLeastOnce, retain, payload.as_bytes())
     {
         log::warn!("Failed to publish status: {e:?}");
+    }
+}
+
+fn publish_retained(client: &Mutex<EspMqttClient<'_>>, topic: &str, payload: &str) {
+    if let Err(e) = client
+        .lock()
+        .unwrap()
+        .publish(topic, QoS::AtLeastOnce, true, payload.as_bytes())
+    {
+        log::warn!("Failed to publish {topic}: {e:?}");
     }
 }

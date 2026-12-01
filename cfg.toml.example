@@ -11,3 +11,5 @@ mqtt_client_id = "esp32-relay"
 topic_relay_prefix = "esp32/relay"
 # Must NOT be under topic_relay_prefix/, or the device receives its own status messages.
 topic_status = "esp32/relay_status"
+# Retained "online"/"offline" (the Last Will). Must NOT be under topic_relay_prefix/ either.
+topic_availability = "esp32/relay_online"

@@ -64,4 +64,6 @@ The section name `[esp32-mqtt-relay]` must match the crate name. `topic_status` 
   station by itself, so every 5s it checks `is_up()` and reconnects if needed. It never touches the relays.
   A failed connect at boot is logged and left to the watchdog instead of aborting `main`.
 - **Status-publisher thread** is the only caller of `publish()`. Every status goes through
-  `status_tx`, including the 30s heartbeat.
+  `status_tx`, including the 30s heartbeat. Status is retained except `rejected_*`. Before each
+  `connected` status it publishes retained `online` to `topic_availability`; `offline` there is the
+  Last Will (set in `MqttClientConfiguration::lwt`, with a 15s keepalive).
