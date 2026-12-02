@@ -115,6 +115,8 @@ plugging an adapter straight on:
 | RX | TX |
 | 5V | 5V, or leave unconnected if the board has another 5 V supply |
 
+![USB-TTL adapter wired to the board's serial header with four jumper wires, with the IO0 and EN buttons at the bottom left](ESP32-UART%20connection.jpg)
+
 Set the adapter to 3.3 V logic. Use short, firm jumper wires. Loose Dupont contacts made the link
 intermittent here, and the adapter dropped off USB several times while the board was being
 handled.
