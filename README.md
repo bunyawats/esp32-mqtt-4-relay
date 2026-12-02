@@ -7,7 +7,8 @@ flashing procedure, and the stock firmware backup. The
 the board itself.
 
 Each relay has its own topic and accepts `on`, `off` or `toggle`. Any MQTT client works
-(`mosquitto_pub`, Home Assistant, an AI agent shelling out, ...).
+(`mosquitto_pub`, Home Assistant, an AI agent shelling out, ...). For a phone UI, there is an
+Android app written in Rust: [bunyawats/esp32-relay-android](https://github.com/bunyawats/esp32-relay-android).
 
 All relays are driven **off** at boot, before WiFi even starts, and stay off until a command
 arrives. Losing the broker or WiFi never changes relay state: the device retries WiFi every 5s
