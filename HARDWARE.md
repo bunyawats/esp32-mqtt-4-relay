@@ -119,6 +119,9 @@ Set the adapter to 3.3 V logic. Use short, firm jumper wires. Loose Dupont conta
 intermittent here, and the adapter dropped off USB several times while the board was being
 handled.
 
+Switch the 220 V AC input off before wiring the adapter. The board must run from the header's 5V
+only while it is connected.
+
 The board has no auto-reset/auto-boot circuit, so boot mode is entered by hand:
 
 1. Hold **IO0**, tap **EN**, then release IO0. The serial port shows
@@ -141,8 +144,8 @@ espflash monitor -p <port> --before no-reset
 The WCH adapter used here shows up as `/dev/cu.usbmodem*` under macOS's generic driver. It
 corrupts any continuous host-to-board burst longer than about 350 bytes, at any baud rate.
 Short commands work, so `espflash board-info --no-stub` connects, but every stub upload fails
-with `MemData` (espflash) or `0107: Checksum error` (esptool). Sending in 256-byte chunks with
-short idle gaps between them works reliably. espflash has no option for that, so flash with
+with `MemData` (espflash) or `0107: Checksum error` (esptool). Sending in short chunks with
+idle gaps between them works. espflash has no option for that, so flash with
 esptool and a patched `serial.Serial.write`. The global `esp32-rust-idf` skill
 (`references/usb-ttl-flashing.md`) has the script:
 
@@ -150,11 +153,14 @@ esptool and a patched `serial.Serial.write`. The global `esp32-rust-idf` skill
 espflash save-image --chip esp32 --merge --flash-size 4mb \
   target/xtensa-esp32-espidf/release/esp32-mqtt-relay merged.bin
 E=.embuild/espressif/python_env/idf5.2_py3.14_env/bin
-CHUNK=256 GAP=0.005 $E/python esptool_gapped.py --chip esp32 -p <port> -b 115200 \
+CHUNK=128 GAP=0.02 $E/python esptool_gapped.py --chip esp32 -p <port> -b 115200 \
   --before no_reset --after no_reset write_flash 0x0 merged.bin
 ```
 
-A 4 MB merged image takes about 2 minutes this way. A different adapter, or WCH's own macOS
+A 4 MB merged image takes about 4 minutes this way. `CHUNK=256 GAP=0.005` (about 2 minutes)
+worked on 2026-10-08, but on 2026-12-02 it failed twice partway through with `The chip stopped
+responding`, while 128/0.02 wrote the whole image. A failed write leaves the board unable to boot
+(`Factory app partition is not bootable`) until a flash completes, but download mode still works. A different adapter, or WCH's own macOS
 driver (ports named `cu.wchusbserial*`), may not need this.
 
 ## Stock (factory) firmware
