@@ -24,7 +24,7 @@ side) and `local-mqtt-broker` skill (broker/network side).
 
 ## Build & flash
 
-Stack: Rust `std` on ESP-IDF (`esp-idf-svc` 0.54, ESP-IDF v5.2.2). `rust-toolchain.toml` pins the
+Stack: Rust `std` on ESP-IDF (`esp-idf-svc` 0.54, ESP-IDF v5.5.6). `rust-toolchain.toml` pins the
 `esp-1.98` toolchain (1.98.1.0), because the 1.99.0.0 esp release fails to build `std` for espidf
 (`AT_FDCWD` not found in `libc`). Install it with
 `espup install --toolchain-version 1.98.1.0 --name esp-1.98 --targets esp32`. `.cargo/config.toml`

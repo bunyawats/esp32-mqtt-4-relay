@@ -154,7 +154,7 @@ esptool and a patched `serial.Serial.write`. The global `esp32-rust-idf` skill
 ```bash
 espflash save-image --chip esp32 --merge --flash-size 4mb \
   target/xtensa-esp32-espidf/release/esp32-mqtt-relay merged.bin
-E=$(ls -d .embuild/espressif/python_env/idf5.2_py3.*_env/bin | tail -1)
+E=$(ls -d .embuild/espressif/python_env/idf5.*_py3.*_env/bin | tail -1)
 CHUNK=128 GAP=0.02 $E/python esptool_gapped.py --chip esp32 -p <port> -b 115200 \
   --before no_reset --after no_reset write_flash 0x0 merged.bin
 ```
