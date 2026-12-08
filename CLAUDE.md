@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ESP32 firmware for a 2-channel relay board, controlled over MQTT (`<prefix>/1..2` ← `on|off|toggle`,
 JSON status on a separate topic). It was derived from the earlier `esp32-mqtt-blink` project;
-the MQTT threading design carries over, and the blink/LED logic was removed. The README has the
+the MQTT design carries over (since rewritten as async tasks), and the blink/LED logic was removed. The README has the
 user-facing MQTT contract.
 
 Target hardware is the "ESP32 Relay X2" board, AC 220 V variant (ESP32-WROOM-32E, relays on
@@ -50,20 +50,30 @@ The section name `[esp32-mqtt-relay]` must match the crate name. `topic_status` 
 
 ## Architecture (`src/main.rs`)
 
-- **Main thread** is the only owner of the relay `PinDriver`s. It sets every relay off before
-  WiFi starts, then blocks on a command channel and applies each `Command`. It mirrors state into
-  the `relay_bits` `AtomicU8` bitmask (bit 0 = relay 1), which the other threads read for status.
-- **Connection-draining thread** pumps `connection.next()` continuously (esp-rs/esp-idf-svc#441).
-  It parses topics and payloads and forwards them over `mpsc` channels. It must **never call
-  `client.publish()`/`subscribe()` itself**, because that deadlocks. On `Disconnected` it clears
-  `subscribed`.
-- **Subscriber thread** polls `subscribed` and retries `subscribe("<prefix>/+")` every 500ms while
-  it is false. That covers both boot and resubscribing after a reconnect (clean session). Don't
-  gate subscribe on a `Connected` event; that has been seen to hang.
-- **WiFi watchdog thread** owns the `BlockingWifi` after boot. esp-idf-svc doesn't reconnect the
-  station by itself, so every 5s it checks `is_up()` and reconnects if needed. It never touches the relays.
-  A failed connect at boot is logged and left to the watchdog instead of aborting `main`.
-- **Status-publisher thread** is the only caller of `publish()`. Every status goes through
-  `status_tx`, including the 30s heartbeat. Status is retained except `rejected_*`. Before each
-  `connected` status it publishes retained `online` to `topic_availability`; `offline` there is the
-  Last Will (set in `MqttClientConfiguration::lwt`, with a 15s keepalive).
+`main` sets every relay off before WiFi starts, then runs everything under one
+`esp_idf_svc::hal::task::block_on` on the main task, as four cooperative tasks joined with
+`embassy_futures::select4`. There are no application threads, `Arc`s, `Mutex`es or atomics: the
+tasks share a `Shared` struct of `Cell`s and `embassy-sync` `NoopRawMutex` channels. The main
+task's stack is set to 16 KiB in `sdkconfig.defaults` (the ESP-IDF default of 3.5 KiB is too
+small); the firmware logs the unused headroom after each subscribe. If any task returns an error,
+`main` returns it.
+
+- **`drive_relays`** is the only owner of the relay `PinDriver`s. It receives each `Command` from
+  the `commands` channel, applies it, mirrors state into the `relay_bits` `Cell<u8>` bitmask
+  (bit 0 = relay 1), which the other tasks read for status, and queues a status.
+- **`pump_connection`** pumps `connection.next()` continuously (esp-rs/esp-idf-svc#441). It
+  parses topics and payloads and forwards them with `try_send` (a full queue drops the message
+  with a warning). It must **never await the client or a full queue**: a `publish()` in flight
+  can be waiting for the event this task is about to consume, so that would deadlock. On
+  `Disconnected` it raises the `disconnected` signal.
+- **`publish_loop`** is the only caller of `subscribe()` and `publish()`. While not subscribed
+  (boot, or after `disconnected`) it retries `subscribe("<prefix>/+")` every 500ms (clean session,
+  so subscriptions are lost on every reconnect). Don't gate subscribe on a `Connected` event; that
+  has been seen to hang. After each successful subscribe it publishes retained `online` to
+  `topic_availability` (`offline` there is the Last Will, set in `MqttClientConfiguration::lwt`
+  with a 15s keepalive), then a `connected` status. It also publishes every queued status and the
+  30s heartbeat. Status is retained except `rejected_*`.
+- **`wifi_watchdog`** owns the `AsyncWifi` after boot. esp-idf-svc doesn't reconnect the station
+  by itself, so it sleeps until a WiFi event (or 5s at most), checks `is_up()` and reconnects if
+  needed, waiting 5s between failed attempts. It never touches the relays. A failed connect at
+  boot is logged and left to the watchdog instead of aborting `main`.

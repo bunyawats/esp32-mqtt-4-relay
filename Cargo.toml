@@ -5,6 +5,10 @@ edition = "2021"
 
 [dependencies]
 esp-idf-svc = { version = "0.52", features = ["critical-section"] }
+# Already in the tree through esp-idf-svc/esp-idf-hal; used directly for select and the
+# channels/signal between the tasks in main.rs.
+embassy-futures = "0.1"
+embassy-sync = "0.7"
 log = "0.4"
 anyhow = "1"
 toml-cfg = "0.2"
