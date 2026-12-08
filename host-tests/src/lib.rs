@@ -4,3 +4,6 @@
 
 #[path = "../../src/settings.rs"]
 mod settings;
+
+#[path = "../../src/protocol.rs"]
+mod protocol;

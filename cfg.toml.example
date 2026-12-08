@@ -15,3 +15,6 @@ topic_relay_prefix = "esp32/relay"
 topic_status = "esp32/relay_status"
 # Retained "online"/"offline" (the Last Will). Must NOT be under topic_relay_prefix/ either.
 topic_availability = "esp32/relay_online"
+# Six digits a phone must type to pair with the BLE configuration window (hold IO0 for 3 s, see
+# docs/ble-config.md). Empty disables BLE configuration. Pick your own; don't reuse an example.
+ble_passkey = ""

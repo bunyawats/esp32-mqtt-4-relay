@@ -64,9 +64,8 @@ impl SettingsStore {
     }
 
     /// Validates `patch` against `defaults` plus what's already saved, then saves the merged
-    /// overrides. Nothing is written if the result is invalid. Used by the BLE configuration
-    /// window (docs/ble-config.md, step 3).
-    #[allow(dead_code)]
+    /// overrides. Nothing is written if the result is invalid (the error is then a
+    /// `settings::Invalid`). Used by the BLE configuration window.
     pub fn save(&self, defaults: &Settings, patch: &SettingsPatch) -> anyhow::Result<Settings> {
         let merged = self.load_patch().merged(patch);
         let settings = defaults.apply(&merged)?;

@@ -1,13 +1,14 @@
 use core::cell::Cell;
 use core::pin::pin;
-use std::time::Duration;
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
 
-use embassy_futures::select::{select3, select4, Either3, Either4};
+use embassy_futures::select::{select, select3, select4, Either, Either3, Either4};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
-use esp_idf_svc::hal::gpio::{Output, PinDriver};
+use esp_idf_svc::hal::gpio::{Input, Output, PinDriver, Pull};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::task::block_on;
 use esp_idf_svc::mqtt::client::{
@@ -18,11 +19,15 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::timer::{EspAsyncTimer, EspTaskTimerService};
 use esp_idf_svc::wifi::{AsyncWifi, AuthMethod, ClientConfiguration, Configuration, EspWifi};
 
+mod ble_config;
+mod protocol;
 mod settings;
 mod settings_store;
 
-use settings::Settings;
-use settings_store::SettingsStore;
+use ble_config::{BleConfig, BleEvent, BLE_EVENTS};
+use protocol::{Info, WindowReason};
+use settings::{Invalid, Settings};
+use settings_store::{SettingsStore, Source};
 
 // --- Config loaded from cfg.toml at build time (see cfg.toml.example) ---
 #[toml_cfg::toml_config]
@@ -43,6 +48,10 @@ pub struct Config {
     /// device drops off without disconnecting.
     #[default("esp32/relay_online")]
     topic_availability: &'static str,
+    /// Six digits a phone must type to pair for BLE configuration (docs/ble-config.md). Empty
+    /// disables BLE configuration.
+    #[default("")]
+    ble_passkey: &'static str,
 }
 
 // --- Firmware behavior constants ---
@@ -66,6 +75,21 @@ const STATUS_QUEUE: usize = 8;
 /// After a fatal error, wait this long before restarting, so a fault that repeats on every boot
 /// doesn't restart the board in a tight loop.
 const RESTART_DELAY_SECS: u64 = 5;
+/// BLE configuration window (docs/ble-config.md). `config_window` wakes every WINDOW_TICK_MS to
+/// poll the IO0 button and drive the LED.
+const WINDOW_TICK_MS: u64 = 100;
+/// IO0 held this many ticks (3 s) opens the window.
+const BUTTON_HOLD_TICKS: u32 = 30;
+/// WiFi or MQTT down this long opens the window by itself.
+const AUTO_OPEN_AFTER: Duration = Duration::from_secs(180);
+/// An open window with no phone connected closes after this long, once the board is healthy.
+const WINDOW_IDLE_CLOSE: Duration = Duration::from_secs(300);
+/// LED half-period while the window is open and no phone is connected (5 ticks = 1 Hz blink).
+const LED_BLINK_TICKS: u32 = 5;
+/// How often an open window with no client checks that it's still advertising (10 ticks = 1 s).
+const ADVERTISING_CHECK_TICKS: u32 = 10;
+/// Delay between notifying "saved" and restarting, so the phone receives the notification.
+const SAVE_RESTART_MS: u64 = 1000;
 
 #[derive(Clone, Copy, Debug)]
 enum Action {
@@ -122,6 +146,11 @@ struct Shared {
     /// Raised by `pump_connection` on every MQTT `Disconnected`, so `publish_loop` resubscribes
     /// (the client uses a clean session, so the broker forgets subscriptions on disconnect).
     disconnected: Signal<NoopRawMutex, ()>,
+    /// Health, for `config_window` and the BLE `info` characteristic. Written by
+    /// `wifi_watchdog` (WiFi, IP) and `publish_loop` (subscribed).
+    wifi_up: Cell<bool>,
+    ip: Cell<Option<Ipv4Addr>>,
+    subscribed: Cell<bool>,
 }
 
 impl Shared {
@@ -131,6 +160,9 @@ impl Shared {
             commands: Channel::new(),
             statuses: Channel::new(),
             disconnected: Signal::new(),
+            wifi_up: Cell::new(false),
+            ip: Cell::new(None),
+            subscribed: Cell::new(false),
         }
     }
 
@@ -179,11 +211,13 @@ fn main() -> anyhow::Result<()> {
         CONFIG.mqtt_client_id,
     )
     .map_err(|e| anyhow::anyhow!("cfg.toml {e}; fix cfg.toml and rebuild"))?;
+    let passkey = protocol::parse_passkey(CONFIG.ble_passkey)
+        .map_err(|e| anyhow::anyhow!("cfg.toml {e}; fix cfg.toml and rebuild"))?;
 
     // Past the config checks, any failure restarts the board. esp-idf-sys ignores main's return
     // value, so returning would leave the board powered but no longer handling MQTT. The relays
     // are already off by then: their pins are reset when `start` drops the drivers.
-    let e = start(&defaults)
+    let e = start(&defaults, passkey)
         .err()
         .unwrap_or_else(|| anyhow::anyhow!("tasks stopped without an error"));
     log::error!("Fatal: {e:?}, restarting in {RESTART_DELAY_SECS}s");
@@ -193,7 +227,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// Sets up the relays and WiFi, then runs the tasks. Only returns on a failure.
-fn start(defaults: &Settings) -> anyhow::Result<()> {
+fn start(defaults: &Settings, passkey: Option<u32>) -> anyhow::Result<()> {
     let peripherals = Peripherals::take()?;
 
     // --- Relays: driven to "off" before anything else (WiFi can take seconds) so a load never
@@ -207,11 +241,18 @@ fn start(defaults: &Settings) -> anyhow::Result<()> {
         set_relay(pin, false)?;
     }
 
+    // IO0 is the download-mode button, but once booted it's an ordinary input (low when pressed).
+    // Holding it opens the BLE configuration window, which the LED on GPIO23 shows.
+    let button = PinDriver::input(peripherals.pins.gpio0, Pull::Up)?;
+    let mut led = PinDriver::output(peripherals.pins.gpio23)?;
+    led.set_low()?;
+
     let sys_loop = EspSystemEventLoop::take()?;
     let nvs = EspDefaultNvsPartition::take()?;
     let timers = EspTaskTimerService::new()?;
 
-    let (settings, source) = SettingsStore::open(nvs.clone())?.load(defaults);
+    let store = SettingsStore::open(nvs.clone())?;
+    let (settings, source) = store.load(defaults);
     log::info!(
         "Settings ({source:?}): wifi_ssid={:?}, mqtt={}, client_id={:?}",
         settings.wifi_ssid,
@@ -247,7 +288,17 @@ fn start(defaults: &Settings) -> anyhow::Result<()> {
 
     // Everything below runs as cooperative tasks on this (main) task's stack. Its size is set in
     // sdkconfig.defaults; the default 3.5 KiB is too small.
-    block_on(run(&mut wifi, relays, &timers, &settings))
+    let window = ConfigWindow {
+        store,
+        defaults,
+        settings: &settings,
+        saved: source == Source::Saved,
+        passkey,
+        button,
+        led,
+    };
+
+    block_on(run(&mut wifi, relays, &timers, &settings, window))
 }
 
 /// Starts WiFi and MQTT, then runs the four tasks until one of them fails.
@@ -256,6 +307,7 @@ async fn run(
     relays: Relays<'_>,
     timers: &EspTaskTimerService,
     settings: &Settings,
+    window: ConfigWindow<'_>,
 ) -> anyhow::Result<()> {
     wifi.start().await?;
     match connect_wifi(wifi).await {
@@ -280,16 +332,22 @@ async fn run(
     let shared = Shared::new();
     let wifi_timer = timers.timer_async()?;
 
-    let result = select4(
-        pin!(wifi_watchdog(wifi, wifi_timer)),
-        pin!(pump_connection(&mut connection, &shared)),
-        pin!(drive_relays(relays, &shared)),
-        pin!(publish_loop(&mut client, &shared, timers)),
+    let result = select(
+        pin!(select4(
+            pin!(wifi_watchdog(wifi, wifi_timer, &shared)),
+            pin!(pump_connection(&mut connection, &shared)),
+            pin!(drive_relays(relays, &shared)),
+            pin!(publish_loop(&mut client, &shared, timers)),
+        )),
+        pin!(config_window(window, &shared, timers)),
     )
     .await;
 
     match result {
-        Either4::First(r) | Either4::Second(r) | Either4::Third(r) | Either4::Fourth(r) => r,
+        Either::First(
+            Either4::First(r) | Either4::Second(r) | Either4::Third(r) | Either4::Fourth(r),
+        )
+        | Either::Second(r) => r,
     }
 }
 
@@ -301,11 +359,23 @@ async fn run(
 async fn wifi_watchdog(
     wifi: &mut AsyncWifi<EspWifi<'static>>,
     mut timer: EspAsyncTimer,
+    shared: &Shared,
 ) -> anyhow::Result<()> {
     let check = Duration::from_secs(WIFI_CHECK_SECS);
     let mut down = false;
     loop {
-        if wifi.is_up().unwrap_or(false) {
+        let up = wifi.is_up().unwrap_or(false);
+        shared.wifi_up.set(up);
+        shared.ip.set(if up {
+            wifi.wifi()
+                .sta_netif()
+                .get_ip_info()
+                .ok()
+                .map(|info| info.ip)
+        } else {
+            None
+        });
+        if up {
             // Returns early on a link change; the timeout (an Err) just means "check again".
             let _ = wifi.wifi_wait(|w| w.is_up(), Some(check)).await;
             continue;
@@ -434,6 +504,7 @@ async fn publish_loop(
                     log::info!("Subscribed to {filter}");
                     log::info!("Main task stack headroom: {} bytes", stack_headroom());
                     subscribed = true;
+                    shared.subscribed.set(true);
                     warned = false;
                     // Replace a retained "offline" Last Will from an earlier drop, then announce
                     // the current state.
@@ -468,6 +539,7 @@ async fn publish_loop(
             Either3::Third(woken) => {
                 woken?;
                 subscribed = false;
+                shared.subscribed.set(false);
             }
         }
     }
@@ -497,7 +569,13 @@ fn set_relay(pin: &mut PinDriver<'_, Output>, on: bool) -> anyhow::Result<()> {
 /// {"relays":["on","off"],"relay":null,"reason":"heartbeat"}.
 async fn publish_status(client: &mut EspAsyncMqttClient, status: &Status) {
     let relays = (0..RELAY_COUNT)
-        .map(|i| if status.relays & (1 << i) != 0 { r#""on""# } else { r#""off""# })
+        .map(|i| {
+            if status.relays & (1 << i) != 0 {
+                r#""on""#
+            } else {
+                r#""off""#
+            }
+        })
         .collect::<Vec<_>>()
         .join(",");
     let relay = status.relay.map_or("null".to_string(), |r| r.to_string());
@@ -524,4 +602,252 @@ async fn publish(client: &mut EspAsyncMqttClient, topic: &str, payload: &str, re
 fn stack_headroom() -> u32 {
     // SAFETY: a null handle means "the calling task", which always exists.
     unsafe { esp_idf_svc::sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) }
+}
+
+/// What `config_window` needs, gathered in `start`.
+struct ConfigWindow<'a> {
+    store: SettingsStore,
+    defaults: &'a Settings,
+    /// The settings the board is running with.
+    settings: &'a Settings,
+    /// True when `settings` includes saved overrides.
+    saved: bool,
+    /// None when `ble_passkey` is empty: the window never opens.
+    passkey: Option<u32>,
+    button: PinDriver<'a, Input>,
+    led: PinDriver<'a, Output>,
+}
+
+struct OpenWindow {
+    reason: WindowReason,
+    connected: bool,
+    /// When the window opened or the last phone disconnected.
+    idle_since: Instant,
+}
+
+/// The BLE configuration window (docs/ble-config.md). It opens when IO0 is held for 3 s, or by
+/// itself when WiFi or MQTT has been down for AUTO_OPEN_AFTER, and closes after
+/// WINDOW_IDLE_CLOSE without a phone once the board is healthy. A valid write to `settings` is
+/// saved to NVS and the board restarts with it. Relays and MQTT keep running throughout.
+async fn config_window(
+    mut w: ConfigWindow<'_>,
+    shared: &Shared,
+    timers: &EspTaskTimerService,
+) -> anyhow::Result<()> {
+    let Some(passkey) = w.passkey else {
+        log::info!("BLE configuration disabled: ble_passkey is empty in cfg.toml");
+        return core::future::pending().await;
+    };
+    let mac = wifi_mac()?;
+    let mac_text = protocol::mac_string(&mac);
+    let name = protocol::device_name(&mac);
+    let fw = firmware_version();
+    let info = |reason: WindowReason| {
+        protocol::info_json(&Info {
+            fw: &fw,
+            mac: &mac_text,
+            settings: w.settings,
+            saved: w.saved,
+            wifi_up: shared.wifi_up.get(),
+            ip: shared.ip.get(),
+            subscribed: shared.subscribed.get(),
+            window: reason,
+        })
+    };
+
+    log::info!("BLE configuration ready: hold IO0 for 3 s to advertise as {name}");
+    let mut tick = timers.timer_async()?;
+    tick.every(Duration::from_millis(WINDOW_TICK_MS))?;
+    let mut restart_timer = timers.timer_async()?;
+    let mut ble: Option<BleConfig> = None;
+    let mut open: Option<OpenWindow> = None;
+    let mut ticks: u32 = 0;
+    let mut held_ticks: u32 = 0;
+    let mut unhealthy_since: Option<Instant> = None;
+
+    loop {
+        match select(tick.tick(), BLE_EVENTS.receive()).await {
+            Either::First(ticked) => {
+                ticked?;
+                ticks = ticks.wrapping_add(1);
+                let now = Instant::now();
+                let pressed = w.button.is_low();
+                if pressed && held_ticks == 0 {
+                    log::info!("IO0 pressed");
+                } else if !pressed && held_ticks > 0 {
+                    log::info!(
+                        "IO0 released after {} ms",
+                        held_ticks as u64 * WINDOW_TICK_MS
+                    );
+                }
+                held_ticks = if pressed {
+                    held_ticks.saturating_add(1)
+                } else {
+                    0
+                };
+                let healthy = shared.wifi_up.get() && shared.subscribed.get();
+                if healthy {
+                    unhealthy_since = None;
+                } else {
+                    unhealthy_since.get_or_insert(now);
+                }
+
+                match &open {
+                    None => {
+                        let reason = if held_ticks == BUTTON_HOLD_TICKS {
+                            Some(WindowReason::Button)
+                        } else if unhealthy_since
+                            .is_some_and(|since| now - since >= AUTO_OPEN_AFTER)
+                        {
+                            Some(WindowReason::Auto)
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = reason {
+                            let ble = match &mut ble {
+                                Some(ble) => ble,
+                                none => none.insert(BleConfig::start(passkey, name.clone())?),
+                            };
+                            ble.open(&info(reason))?;
+                            log::info!(
+                                "Configuration window open ({}), advertising as {}",
+                                reason.as_str(),
+                                ble.name()
+                            );
+                            open = Some(OpenWindow {
+                                reason,
+                                connected: false,
+                                idle_since: now,
+                            });
+                        }
+                    }
+                    Some(o) => {
+                        if !o.connected && ticks.is_multiple_of(ADVERTISING_CHECK_TICKS) {
+                            if let Some(ble) = &ble {
+                                match ble.keep_advertising() {
+                                    Ok(true) => {
+                                        log::warn!("BLE advertising had stopped; restarted it")
+                                    }
+                                    Ok(false) => {}
+                                    // Not fatal: retried on the next check.
+                                    Err(e) => log::warn!("{e:?}"),
+                                }
+                            }
+                        }
+                        if !o.connected && healthy && now - o.idle_since >= WINDOW_IDLE_CLOSE {
+                            if let Some(ble) = &ble {
+                                ble.close()?;
+                            }
+                            log::info!("Configuration window closed");
+                            open = None;
+                        }
+                    }
+                }
+
+                // While closed it's on only while IO0 is held, as feedback; once open, it's on while a
+                // phone is connected and blinks otherwise.
+                let led_on = match &open {
+                    None => held_ticks > 0,
+                    Some(o) if o.connected => true,
+                    Some(_) => (ticks / LED_BLINK_TICKS).is_multiple_of(2),
+                };
+                if led_on {
+                    w.led.set_high()?;
+                } else {
+                    w.led.set_low()?;
+                }
+            }
+            Either::Second(event) => {
+                let (Some(ble), Some(o)) = (&ble, open.as_mut()) else {
+                    continue;
+                };
+                match event {
+                    BleEvent::Connected => {
+                        o.connected = true;
+                        ble.set_info(&info(o.reason));
+                    }
+                    BleEvent::Disconnected => {
+                        o.connected = false;
+                        o.idle_since = Instant::now();
+                    }
+                    BleEvent::Write(data) => {
+                        if handle_write(ble, &w.store, w.defaults, &data) {
+                            restart_timer
+                                .after(Duration::from_millis(SAVE_RESTART_MS))
+                                .await?;
+                            log::info!("Restarting with the new settings");
+                            // SAFETY: esp_restart has no preconditions and does not return.
+                            unsafe { esp_idf_svc::sys::esp_restart() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Validates and saves one write to `settings`, and reports the outcome on `result`. Returns
+/// true when new settings were saved and the board should restart.
+fn handle_write(ble: &BleConfig, store: &SettingsStore, defaults: &Settings, data: &[u8]) -> bool {
+    let patch = match protocol::parse_write(data) {
+        Ok(patch) => patch,
+        Err(rejection) => {
+            log::warn!("Rejected settings write: {}", rejection.reason);
+            ble.send_result(&protocol::result_rejected(None, &rejection.reason));
+            return false;
+        }
+    };
+    match store.save(defaults, &patch) {
+        Ok(settings) => {
+            log::info!(
+                "Saved settings: wifi_ssid={:?}, mqtt={}, client_id={:?}",
+                settings.wifi_ssid,
+                settings.mqtt_url(),
+                settings.mqtt_client_id
+            );
+            ble.send_result(&protocol::result_saved(SAVE_RESTART_MS));
+            true
+        }
+        Err(e) => {
+            if let Some(invalid) = e.downcast_ref::<Invalid>() {
+                log::warn!("Rejected settings: {invalid}");
+                ble.send_result(&protocol::result_rejected(
+                    Some(invalid.field),
+                    invalid.reason,
+                ));
+            } else {
+                log::error!("Saving settings failed: {e:?}");
+                ble.send_result(&protocol::result_error(&e.to_string()));
+            }
+            false
+        }
+    }
+}
+
+/// The WiFi station MAC address, used for the BLE device name and `info`.
+fn wifi_mac() -> anyhow::Result<[u8; 6]> {
+    let mut mac = [0u8; 6];
+    // SAFETY: esp_read_mac writes exactly 6 bytes into the buffer.
+    esp_idf_svc::sys::esp!(unsafe {
+        esp_idf_svc::sys::esp_read_mac(
+            mac.as_mut_ptr(),
+            esp_idf_svc::sys::esp_mac_type_t_ESP_MAC_WIFI_STA,
+        )
+    })?;
+    Ok(mac)
+}
+
+/// The app version ESP-IDF embeds at build time (`git describe` of the repo).
+fn firmware_version() -> String {
+    // SAFETY: esp_app_get_description returns a pointer to the static app descriptor, whose
+    // `version` is a NUL-terminated string.
+    unsafe {
+        core::ffi::CStr::from_ptr(
+            (*esp_idf_svc::sys::esp_app_get_description())
+                .version
+                .as_ptr(),
+        )
+        .to_string_lossy()
+        .into_owned()
+    }
 }

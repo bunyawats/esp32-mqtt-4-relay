@@ -114,6 +114,35 @@ broker publishes when the device drops off. With a 15 s keepalive that takes abo
 mosquitto_sub -h your-broker-host.local -t esp32/relay_online -v
 ```
 
+## Changing WiFi and MQTT settings over Bluetooth
+
+The WiFi and MQTT values in `cfg.toml` are only the factory defaults. You can change them on a
+running board over Bluetooth Low Energy, without rebuilding or reflashing
+([docs/ble-config.md](docs/ble-config.md) has the full design and the GATT interface):
+
+1. Set `ble_passkey` in `cfg.toml` to six digits of your own before building. If it's empty,
+   Bluetooth configuration is disabled.
+2. Hold the board's **IO0** button for 3 s. The board advertises as `relay-setup-XXXX` (the last
+   four hex digits of its MAC). It also opens this window by itself after 3 minutes without WiFi
+   or MQTT, for when the button is out of reach.
+3. Connect and pair with the passkey, then write the fields to change. From a Mac:
+
+   ```bash
+   uv run tools/ble_config.py info
+   uv run tools/ble_config.py set '{"mqtt_host":"mqtt-broker.local"}'
+   uv run tools/ble_config.py set '{"wifi_ssid":"NewNetwork","wifi_pass":"new-password"}'
+   ```
+
+The board validates the whole change, saves it, and restarts with it. Invalid values are
+rejected and nothing is saved. The fields are `wifi_ssid`, `wifi_pass`, `mqtt_host`,
+`mqtt_port` and `mqtt_client_id`. Saved values survive power cycles and normal restarts;
+flashing a merged image erases them, back to the `cfg.toml` defaults. The window closes 5 minutes
+after the last client disconnects, once the board is connected again. Relays and MQTT keep
+working while it's open.
+
+Flashing a merged image also erases the board's Bluetooth pairings. If a phone or Mac that was
+paired before can't connect afterwards, forget the board in its Bluetooth settings and pair again.
+
 ### Testing on the board
 
 On the broker host itself, `-h localhost` works. Watch status in one terminal:
@@ -152,10 +181,11 @@ done
 
 ## How it works
 
-The firmware runs as four async tasks on ESP-IDF's main task, under one
-`esp_idf_svc::hal::task::block_on` joined with `embassy_futures::select4`. There are no
-application threads and no locks: the tasks take turns on one stack and talk through
-`embassy-sync` channels and a signal.
+The firmware runs as five async tasks on ESP-IDF's main task, under one
+`esp_idf_svc::hal::task::block_on` (`embassy_futures::select4` nested in a `select`). There are
+no application threads and no locks: the tasks take turns on one stack and talk through
+`embassy-sync` channels and a signal. The only other thread is NimBLE's host task, whose
+callbacks pass events to `config_window` through one cross-thread channel.
 
 ```text
               MQTT broker
@@ -171,6 +201,7 @@ application threads and no locks: the tasks take turns on one stack and talk thr
                           GPIO16 / GPIO17
 
    wifi_watchdog: keeps the WiFi station connected (separate, touches nothing else)
+   config_window: IO0 button, LED, and the Bluetooth configuration service
 ```
 
 | Task | Job |
@@ -179,11 +210,13 @@ application threads and no locks: the tasks take turns on one stack and talk thr
 | `drive_relays` | The only owner of the relay pins. It applies each command and queues a status with the new relay state. |
 | `publish_loop` | The only caller of `subscribe()` and `publish()`. Until it's subscribed (at boot, or after a disconnect) it retries `subscribe("<prefix>/+")` every 500 ms. Each time that succeeds, it publishes `online` and a `connected` status. It also publishes every queued status and the 30 s heartbeat. |
 | `wifi_watchdog` | Sleeps until a WiFi event or 5 s at most, and reconnects the station when it's down. esp-idf-svc doesn't reconnect it by itself. |
+| `config_window` | Polls IO0 every 100 ms, drives the LED, opens and closes the Bluetooth configuration window, and saves settings written over BLE, then restarts. |
 
 If any task returns an error, `main` restarts the board (see above). The main task's stack is
 16 KiB (`sdkconfig.defaults`; ESP-IDF's 3.5 KiB default is too small), and the firmware logs the
 unused part after each subscribe as `Main task stack headroom`. On the board, about 11.7 KB
-stayed unused through broker restarts and a WiFi drop.
+stayed unused through broker restarts and a WiFi drop before `config_window` was added, and
+about 10.5 KB after.
 
 Measured recovery on the board (2026-12-08): after a broker restart the device was subscribed again
 within about 15 s, and after a WiFi outage it was back about 15 s after the WiFi returned. Neither
@@ -191,6 +224,6 @@ needed a reboot, and relay state was kept both times.
 
 ## Notes / next steps
 
-- WiFi and MQTT credentials are embedded in the firmware binary. For stronger isolation, move to
-  NVS-based provisioning.
+- The `cfg.toml` defaults, including the WiFi password and the BLE passkey, are embedded in the
+  firmware binary. Settings changed over Bluetooth are stored in NVS (unencrypted).
 - Relay state is not persisted: after a power cycle all relays are off.
