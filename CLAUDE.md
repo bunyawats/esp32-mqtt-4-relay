@@ -39,8 +39,30 @@ cargo clippy --release
 To flash, put the board in download mode (hold IO0, tap EN), write a merged image with the
 gapped esptool from `HARDWARE.md`, then power-cycle the board (no buttons) to run it.
 
+esp-idf-sys builds an ESP-IDF Python env under `.embuild/espressif/python_env/` for whichever
+`python3` is current. After a Homebrew Python upgrade, the first build creates a new env and can
+fail once in `ensurepip`; rerunning the build fixes it. Older envs lose their interpreter, so
+use the newest env for esptool.
+
 The repo has no tests, and host `cargo test` doesn't work with this target config. To check
-behavior, flash the board and drive it with `mosquitto_pub`/`mosquitto_sub`.
+behavior, flash the board and drive it with `mosquitto_pub`/`mosquitto_sub` (the README has the
+commands). After changing the tasks in `main.rs`, run the full check on the board:
+
+1. Switch each relay with `on`/`off`/`toggle` and ask the user whether it clicked (status only
+   shows what the firmware thinks).
+2. Send `esp32/relay/3` and a bad payload, and expect `rejected_invalid_relay` and
+   `rejected_invalid_command`.
+3. Restart the broker (`brew services restart mosquitto`). The board should log
+   `Subscribed to esp32/relay/+` and publish `online` and `connected` within about 15s, with no
+   reboot.
+4. Drop the board's WiFi. The broker Mac is on WiFi too, so ask the user to turn off only the
+   2.4 GHz band (the ESP32 can't use 5 GHz) or block the board's MAC, not all WiFi. The broker
+   publishes `offline` after about 22s, and the board should be back about 15s after the WiFi.
+5. Read `Main task stack headroom` on serial after a resubscribe.
+
+If the board can't resolve the broker (`getaddrinfo() returns 202`), check
+`scutil --get LocalHostName` on the broker Mac first. macOS sometimes renames it to
+`mqtt-broker-2`, which breaks `mqtt-broker.local`.
 
 ## Configuration
 
@@ -55,7 +77,9 @@ The section name `[esp32-mqtt-relay]` must match the crate name. `topic_status` 
 `embassy_futures::select4`. There are no application threads, `Arc`s, `Mutex`es or atomics: the
 tasks share a `Shared` struct of `Cell`s and `embassy-sync` `NoopRawMutex` channels. The main
 task's stack is set to 16 KiB in `sdkconfig.defaults` (the ESP-IDF default of 3.5 KiB is too
-small); the firmware logs the unused headroom after each subscribe. If any task returns an error,
+small); the firmware logs the unused headroom after each subscribe. On 2026-12-08 about 11.7 KB
+stayed unused through broker restarts and a WiFi drop, so don't go below about 10 KiB without
+measuring again. If any task returns an error,
 `main` logs it and restarts the board after 5s (esp-idf-sys ignores `main`'s return value, so
 returning would leave the board powered but no longer handling MQTT).
 
@@ -73,8 +97,14 @@ returning would leave the board powered but no longer handling MQTT).
   has been seen to hang. After each successful subscribe it publishes retained `online` to
   `topic_availability` (`offline` there is the Last Will, set in `MqttClientConfiguration::lwt`
   with a 15s keepalive), then a `connected` status. It also publishes every queued status and the
-  30s heartbeat. Status is retained except `rejected_*`.
+  30s heartbeat. Status is retained except `rejected_*`. Awaiting `publish()`/`subscribe()` here
+  doesn't block the other tasks: `EspAsyncMqttClient` runs the blocking ESP-IDF calls on its own
+  worker thread, so `pump_connection` keeps draining events meanwhile.
 - **`wifi_watchdog`** owns the `AsyncWifi` after boot. esp-idf-svc doesn't reconnect the station
   by itself, so it sleeps until a WiFi event (or 5s at most), checks `is_up()` and reconnects if
   needed, waiting 5s between failed attempts. It never touches the relays. A failed connect at
   boot is logged and left to the watchdog instead of aborting `main`.
+
+`Cargo.toml` depends on `embassy-sync` 0.9 directly, while esp-idf-hal 0.48 still uses 0.8, so the
+build has both. Their types are distinct, so don't pass this crate's channels or signals to
+esp-idf-hal APIs.
