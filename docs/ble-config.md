@@ -61,13 +61,18 @@ struct Settings {
 }
 ```
 
-- `cfg.toml` stays and becomes the **factory defaults**. `mqtt_url` there is split into host and
-  port. New key `ble_passkey` (6 digits). If it's empty, BLE configuration is disabled, so a build
-  never ships with a guessable default.
-- Saved settings live in NVS, namespace `relaycfg`, key `settings`, as one JSON object with a
-  `"v": 1` version field. One key means one atomic write. At boot: defaults from `cfg.toml`,
-  then any saved fields on top. An NVS value that fails to parse or validate is logged and
-  ignored.
+- `cfg.toml` stays and becomes the **factory defaults**. Its keys don't change: `mqtt_url`
+  (`mqtt://host[:port]`) is parsed into host and port at boot, so existing `cfg.toml` files keep
+  working. The defaults must be valid on their own, or the firmware refuses to start. Step 3 adds
+  `ble_passkey` (6 digits); if it's empty, BLE configuration is disabled, so a build never ships
+  with a guessable default.
+- Saved settings live in NVS, namespace `relaycfg`, key `settings_v1` (the format version is in
+  the key name), as one JSON object holding **only the overridden fields** (the same
+  `SettingsPatch` the BLE `settings` write uses). A field nobody changed keeps following the
+  `cfg.toml` default of whatever firmware is flashed. One key means one atomic write. At boot:
+  defaults from `cfg.toml`, then the saved fields on top. A saved value that fails to read, parse
+  or validate is logged and ignored, so a bad save can't stop the board booting.
+- Flashing a merged image erases NVS, so a full reflash also resets the saved settings.
 - The firmware builds `mqtt://<host>:<port>` at runtime. `CONFIG.*` reads in `main.rs` become
   reads of a `Settings` that lives for the whole program.
 - Saving restarts the board (reusing the restart path), so every task starts with the new
@@ -209,8 +214,10 @@ Until the Android screen exists, use nRF Connect to drive the GATT interface.
 1. **ESP-IDF v5.5.6 on its own** (PR 1): the version bump, with no BLE code, and the full on-board
    checklist. Update `CLAUDE.md` and the `esp32-rust-idf` skill (version pin, the two esp-idf-svc
    bugs).
-2. **Settings and NVS** (PR 2): the `Settings` struct, `cfg.toml` split into defaults, NVS
-   load and save, no BLE yet. Verify that defaults-only boots behave as before.
+2. **Settings and NVS** (PR 2): `src/settings.rs` (pure Rust: `Settings`, `SettingsPatch`,
+   validation, `mqtt_url` parsing, unit tests in `host-tests/`) and `src/settings_store.rs` (NVS
+   load and save). No BLE yet. Verify that defaults-only boots behave as before, and that a saved
+   override is used.
 3. **Configuration window and GATT service** (PR 3): `config_window`, the IO0 button, the LED, the
    service above, auto-open. Remove `src/bin/ble_spike.rs`. Update the README (how to reconfigure)
    and this doc's status.

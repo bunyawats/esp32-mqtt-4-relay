@@ -1,4 +1,5 @@
 /target
+/host-tests/target
 cfg.toml
 /.embuild
 .idea/

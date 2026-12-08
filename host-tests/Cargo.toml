@@ -1,0 +1,13 @@
+# Host-side unit tests for the parts of the firmware that are plain Rust. The firmware itself only
+# builds for Xtensa, so `cargo test` can't run there. Run from this directory:
+#   cargo +stable test --target "$(rustc +stable -vV | sed -n 's/^host: //p')"
+# (`--target` overrides the Xtensa target that ../.cargo/config.toml sets for the whole repo.)
+[package]
+name = "host-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,3 +1,5 @@
+# Compiled into the firmware as its factory defaults. WiFi and MQTT values saved on the board (in
+# NVS) override these at boot; flashing a merged image erases them.
 [esp32-mqtt-relay]
 wifi_ssid = ""
 wifi_pass = ""
