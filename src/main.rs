@@ -1,17 +1,22 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::thread;
+use core::cell::Cell;
+use core::pin::pin;
 use std::time::Duration;
 
+use embassy_futures::select::{select3, select4, Either3, Either4};
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::gpio::{Output, PinDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
+use esp_idf_svc::hal::task::block_on;
 use esp_idf_svc::mqtt::client::{
-    EspMqttClient, EventPayload, LwtConfiguration, MqttClientConfiguration, QoS,
+    EspAsyncMqttClient, EspAsyncMqttConnection, EventPayload, LwtConfiguration,
+    MqttClientConfiguration, QoS,
 };
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
-use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
+use esp_idf_svc::timer::{EspAsyncTimer, EspTaskTimerService};
+use esp_idf_svc::wifi::{AsyncWifi, AuthMethod, ClientConfiguration, Configuration, EspWifi};
 
 // --- Config loaded from cfg.toml at build time (see cfg.toml.example) ---
 #[toml_cfg::toml_config]
@@ -45,10 +50,16 @@ const MQTT_KEEP_ALIVE_SECS: u64 = 15;
 const AVAILABILITY_ONLINE: &str = "online";
 const AVAILABILITY_OFFLINE: &str = "offline";
 const SUBSCRIBE_RETRY_MS: u64 = 500;
+/// How often the WiFi watchdog re-checks the link when no WiFi event has woken it, and how long it
+/// waits between failed reconnects.
 const WIFI_CHECK_SECS: u64 = 5;
-/// `connect()`/`wait_netif_up()` log errors with Debug formatting; the default pthread stack
-/// (3 KiB) is too tight for that.
-const WIFI_WATCHDOG_STACK: usize = 8 * 1024;
+/// Queue depths between the tasks. Commands arrive one MQTT message at a time and are applied in
+/// microseconds, so these only matter for bursts.
+const COMMAND_QUEUE: usize = 8;
+const STATUS_QUEUE: usize = 8;
+/// After a fatal error, wait this long before restarting, so a fault that repeats on every boot
+/// doesn't restart the board in a tight loop.
+const RESTART_DELAY_SECS: u64 = 5;
 
 #[derive(Clone, Copy, Debug)]
 enum Action {
@@ -90,6 +101,42 @@ struct Status {
     reason: &'static str,
 }
 
+type Relays<'d> = [PinDriver<'d, Output>; RELAY_COUNT];
+
+/// State shared by the tasks in `run`. They all run on the main task under one `block_on`, so
+/// plain `Cell`s and `NoopRawMutex` channels are enough: no `Arc`, `Mutex` or atomics.
+struct Shared {
+    /// Bitmask of energized relays (bit 0 = relay 1). Written only by `drive_relays`, which owns
+    /// the pins; read by the others for status snapshots.
+    relay_bits: Cell<u8>,
+    /// `pump_connection` -> `drive_relays`.
+    commands: Channel<NoopRawMutex, Command, COMMAND_QUEUE>,
+    /// Every producer -> `publish_loop`, the only caller of `publish()`.
+    statuses: Channel<NoopRawMutex, Status, STATUS_QUEUE>,
+    /// Raised by `pump_connection` on every MQTT `Disconnected`, so `publish_loop` resubscribes
+    /// (the client uses a clean session, so the broker forgets subscriptions on disconnect).
+    disconnected: Signal<NoopRawMutex, ()>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            relay_bits: Cell::new(0),
+            commands: Channel::new(),
+            statuses: Channel::new(),
+            disconnected: Signal::new(),
+        }
+    }
+
+    fn snapshot(&self, relay: Option<u8>, reason: &'static str) -> Status {
+        Status {
+            relays: self.relay_bits.get(),
+            relay,
+            reason,
+        }
+    }
+}
+
 /// Parses the relay number out of `<prefix>/<n>`. Returns Err with the raw suffix if the topic is
 /// under the prefix but `n` isn't 1..=RELAY_COUNT, so the caller can report the rejection.
 fn parse_relay_topic<'a>(prefix: &str, topic: &'a str) -> Option<Result<u8, &'a str>> {
@@ -104,28 +151,40 @@ fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
 
-    let app_config = CONFIG;
-
     // The device subscribes to "<prefix>/+", so its own publish topics must not be under it.
-    let relay_subtopic = format!("{}/", app_config.topic_relay_prefix);
-    for topic in [app_config.topic_status, app_config.topic_availability] {
+    let relay_subtopic = format!("{}/", CONFIG.topic_relay_prefix);
+    for topic in [CONFIG.topic_status, CONFIG.topic_availability] {
         if topic.starts_with(&relay_subtopic) {
             anyhow::bail!("{topic} is under topic_relay_prefix; fix cfg.toml");
         }
     }
 
-    if app_config.wifi_ssid.is_empty() {
+    if CONFIG.wifi_ssid.is_empty() {
         anyhow::bail!(
             "wifi_ssid is empty — fill in cfg.toml (see cfg.toml.example) before building"
         );
     }
 
+    // Past the config checks, any failure restarts the board. esp-idf-sys ignores main's return
+    // value, so returning would leave the board powered but no longer handling MQTT. The relays
+    // are already off by then: their pins are reset when `start` drops the drivers.
+    let e = start()
+        .err()
+        .unwrap_or_else(|| anyhow::anyhow!("tasks stopped without an error"));
+    log::error!("Fatal: {e:?}, restarting in {RESTART_DELAY_SECS}s");
+    std::thread::sleep(Duration::from_secs(RESTART_DELAY_SECS));
+    // SAFETY: esp_restart has no preconditions and does not return.
+    unsafe { esp_idf_svc::sys::esp_restart() }
+}
+
+/// Sets up the relays and WiFi, then runs the tasks. Only returns on a failure.
+fn start() -> anyhow::Result<()> {
     let peripherals = Peripherals::take()?;
 
     // --- Relays: driven to "off" before anything else (WiFi can take seconds) so a load never
     // floats in an undefined state during boot. Relay N is `relays[N - 1]`. GPIO16/17 were
     // found with `pin_probe` (see HARDWARE.md). ---
-    let mut relays: [PinDriver<'_, Output>; RELAY_COUNT] = [
+    let mut relays: Relays<'_> = [
         PinDriver::output(peripherals.pins.gpio16)?,
         PinDriver::output(peripherals.pins.gpio17)?,
     ];
@@ -135,207 +194,172 @@ fn main() -> anyhow::Result<()> {
 
     let sys_loop = EspSystemEventLoop::take()?;
     let nvs = EspDefaultNvsPartition::take()?;
+    let timers = EspTaskTimerService::new()?;
 
-    // --- WiFi setup ---
-    let mut wifi = BlockingWifi::wrap(
+    let mut wifi = AsyncWifi::wrap(
         EspWifi::new(peripherals.modem, sys_loop.clone(), Some(nvs))?,
         sys_loop,
+        timers.clone(),
     )?;
 
     wifi.set_configuration(&Configuration::Client(ClientConfiguration {
-        ssid: app_config.wifi_ssid.try_into().unwrap(),
-        password: app_config.wifi_pass.try_into().unwrap(),
+        ssid: CONFIG
+            .wifi_ssid
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("wifi_ssid is too long"))?,
+        password: CONFIG
+            .wifi_pass
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("wifi_pass is too long"))?,
         auth_method: AuthMethod::WPA2Personal,
         ..Default::default()
     }))?;
 
-    wifi.start()?;
-    match connect_wifi(&mut wifi) {
+    // Everything below runs as cooperative tasks on this (main) task's stack. Its size is set in
+    // sdkconfig.defaults; the default 3.5 KiB is too small.
+    block_on(run(&mut wifi, relays, &timers))
+}
+
+/// Starts WiFi and MQTT, then runs the four tasks until one of them fails.
+async fn run(
+    wifi: &mut AsyncWifi<EspWifi<'static>>,
+    relays: Relays<'_>,
+    timers: &EspTaskTimerService,
+) -> anyhow::Result<()> {
+    wifi.start().await?;
+    match connect_wifi(wifi).await {
         Ok(()) => log::info!("WiFi connected"),
         Err(e) => log::warn!("WiFi connect failed at boot: {e:?}, watchdog will retry"),
     }
 
-    // --- WiFi watchdog thread: owns `wifi` from here on. esp-idf-svc doesn't reconnect the
-    // station on its own, so after a router reboot or AP dropout this retries every
-    // WIFI_CHECK_SECS until the interface is back up. Relay state is untouched. The MQTT client
-    // reconnects by itself once the network returns, and the subscriber thread resubscribes. ---
-    thread::Builder::new()
-        .stack_size(WIFI_WATCHDOG_STACK)
-        .spawn(move || {
-            let mut down = false;
-            loop {
-                if !wifi.is_up().unwrap_or(false) {
-                    if !down {
-                        log::warn!("WiFi down, reconnecting...");
-                        down = true;
-                    }
-                    match connect_wifi(&mut wifi) {
-                        Ok(()) => {
-                            log::info!("WiFi reconnected");
-                            down = false;
-                        }
-                        Err(e) => log::warn!("WiFi reconnect failed: {e:?}"),
-                    }
-                }
-                thread::sleep(Duration::from_secs(WIFI_CHECK_SECS));
-            }
-        })?;
-
-    // --- Shared state ---
-    // `relay_bits`: bitmask of energized relays (bit 0 = relay 1). Written only by the main
-    // thread (which owns the pins); read by others for status snapshots.
-    // `subscribed`: true while the relay-topic subscription is live. Cleared on every MQTT
-    // Disconnected event so the subscriber thread resubscribes after the broker comes back
-    // (the client uses a clean session, so the broker forgets subscriptions on disconnect).
-    let relay_bits = Arc::new(AtomicU8::new(0));
-    let subscribed = Arc::new(AtomicBool::new(false));
-
-    // --- MQTT setup ---
     let mqtt_config = MqttClientConfiguration {
-        client_id: Some(app_config.mqtt_client_id),
+        client_id: Some(CONFIG.mqtt_client_id),
         keep_alive_interval: Some(Duration::from_secs(MQTT_KEEP_ALIVE_SECS)),
         lwt: Some(LwtConfiguration {
-            topic: app_config.topic_availability,
+            topic: CONFIG.topic_availability,
             payload: AVAILABILITY_OFFLINE.as_bytes(),
             qos: QoS::AtLeastOnce,
             retain: true,
         }),
         ..Default::default()
     };
+    let (mut client, mut connection) = EspAsyncMqttClient::new(CONFIG.mqtt_url, &mqtt_config)?;
 
-    let (client, mut connection) = EspMqttClient::new(app_config.mqtt_url, &mqtt_config)?;
-    let client = Arc::new(Mutex::new(client));
+    let shared = Shared::new();
+    let wifi_timer = timers.timer_async()?;
 
-    // Commands flow drainer -> main thread (which owns the pins). Status flows from every
-    // producer -> the status-publisher thread, the only thread that calls `publish()`.
-    let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
-    let (status_tx, status_rx) = mpsc::channel::<Status>();
+    let result = select4(
+        pin!(wifi_watchdog(wifi, wifi_timer)),
+        pin!(pump_connection(&mut connection, &shared)),
+        pin!(drive_relays(relays, &shared)),
+        pin!(publish_loop(&mut client, &shared, timers)),
+    )
+    .await;
 
-    // --- Connection-draining thread: must be pumping `connection.next()` continuously or the
-    // client's internal connect/subscribe state machine never progresses (esp-rs/esp-idf-svc#441).
-    // It must never call a blocking client method itself (`publish()` from here deadlocks), so
-    // it only forwards over channels. ---
-    {
-        let prefix = app_config.topic_relay_prefix;
-        let relay_bits = relay_bits.clone();
-        let subscribed = subscribed.clone();
-        let status_tx = status_tx.clone();
-        thread::spawn(move || {
-            while let Ok(event) = connection.next() {
-                match event.payload() {
-                    EventPayload::Received { topic, data, .. } => {
-                        let Some(topic) = topic else { continue };
-                        let reject = |relay: Option<u8>, reason| {
-                            let _ = status_tx.send(Status {
-                                relays: relay_bits.load(Ordering::Relaxed),
-                                relay,
-                                reason,
-                            });
-                        };
-                        match parse_relay_topic(prefix, topic) {
-                            None => log::warn!("Received message on unexpected topic: {topic}"),
-                            Some(Err(suffix)) => {
-                                log::warn!("Rejected unknown relay: {suffix}");
-                                reject(None, "rejected_invalid_relay");
-                            }
-                            Some(Ok(relay)) => {
-                                match std::str::from_utf8(data).ok().and_then(Action::parse) {
-                                    Some(action) => {
-                                        let _ = cmd_tx.send(Command { relay, action });
-                                    }
-                                    None => {
-                                        log::warn!(
-                                            "Rejected invalid payload for relay {relay}: {:?}",
-                                            String::from_utf8_lossy(data)
-                                        );
-                                        reject(Some(relay), "rejected_invalid_command");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    EventPayload::Disconnected => {
-                        log::warn!("MQTT disconnected");
-                        subscribed.store(false, Ordering::Relaxed);
-                    }
-                    _ => {}
+    match result {
+        Either4::First(r) | Either4::Second(r) | Either4::Third(r) | Either4::Fourth(r) => r,
+    }
+}
+
+/// Keeps the station connected. esp-idf-svc doesn't reconnect it on its own, so after a router
+/// reboot or AP dropout this retries until the interface is back up. While the link is up it
+/// sleeps until the next WiFi event (such as a disconnect), re-checking every WIFI_CHECK_SECS
+/// anyway. Relay state is untouched. The MQTT client reconnects by itself once the network
+/// returns, and `publish_loop` resubscribes.
+async fn wifi_watchdog(
+    wifi: &mut AsyncWifi<EspWifi<'static>>,
+    mut timer: EspAsyncTimer,
+) -> anyhow::Result<()> {
+    let check = Duration::from_secs(WIFI_CHECK_SECS);
+    let mut down = false;
+    loop {
+        if wifi.is_up().unwrap_or(false) {
+            // Returns early on a link change; the timeout (an Err) just means "check again".
+            let _ = wifi.wifi_wait(|w| w.is_up(), Some(check)).await;
+            continue;
+        }
+        if !down {
+            log::warn!("WiFi down, reconnecting...");
+            down = true;
+        }
+        match connect_wifi(wifi).await {
+            Ok(()) => {
+                log::info!("WiFi reconnected");
+                down = false;
+            }
+            Err(e) => {
+                log::warn!("WiFi reconnect failed: {e:?}");
+                timer.after(check).await?;
+            }
+        }
+    }
+}
+
+/// Pumps the MQTT connection. It must keep running, or the client's internal connect/subscribe
+/// state machine never progresses (esp-rs/esp-idf-svc#441). It must never wait on the client or
+/// on a full queue, because a `publish()` in flight can be waiting for this very event to be
+/// consumed. So it only parses and forwards with `try_send`.
+async fn pump_connection(
+    connection: &mut EspAsyncMqttConnection,
+    shared: &Shared,
+) -> anyhow::Result<()> {
+    while let Ok(event) = connection.next().await {
+        match event.payload() {
+            EventPayload::Received {
+                topic: Some(topic),
+                data,
+                ..
+            } => handle_message(shared, topic, data),
+            EventPayload::Disconnected => {
+                log::warn!("MQTT disconnected");
+                shared.disconnected.signal(());
+            }
+            _ => {}
+        }
+    }
+    anyhow::bail!("MQTT connection closed")
+}
+
+/// Turns one received message into a command for `drive_relays`, or a rejection status.
+fn handle_message(shared: &Shared, topic: &str, data: &[u8]) {
+    let reject = |relay: Option<u8>, reason: &'static str| {
+        if shared
+            .statuses
+            .try_send(shared.snapshot(relay, reason))
+            .is_err()
+        {
+            log::warn!("Status queue full, dropped {reason}");
+        }
+    };
+    match parse_relay_topic(CONFIG.topic_relay_prefix, topic) {
+        None => log::warn!("Received message on unexpected topic: {topic}"),
+        Some(Err(suffix)) => {
+            log::warn!("Rejected unknown relay: {suffix}");
+            reject(None, "rejected_invalid_relay");
+        }
+        Some(Ok(relay)) => match std::str::from_utf8(data).ok().and_then(Action::parse) {
+            Some(action) => {
+                if shared.commands.try_send(Command { relay, action }).is_err() {
+                    log::warn!("Command queue full, dropped {action:?} for relay {relay}");
                 }
             }
-            log::warn!("MQTT connection closed");
-        });
-    }
-
-    // --- Status-publisher thread (see channel comment above). ---
-    {
-        let client = client.clone();
-        let topic_status = app_config.topic_status;
-        let topic_availability = app_config.topic_availability;
-        thread::spawn(move || {
-            while let Ok(status) = status_rx.recv() {
-                // "connected" follows every (re)subscribe: announce availability first, replacing
-                // a retained "offline" Last Will from an earlier drop.
-                if status.reason == "connected" {
-                    publish_retained(&client, topic_availability, AVAILABILITY_ONLINE);
-                }
-                publish_status(&client, topic_status, &status);
+            None => {
+                log::warn!(
+                    "Rejected invalid payload for relay {relay}: {:?}",
+                    String::from_utf8_lossy(data)
+                );
+                reject(Some(relay), "rejected_invalid_command");
             }
-        });
+        },
     }
+}
 
-    // --- Subscriber thread: whenever `subscribed` is false (boot, or after a disconnect), retry
-    // subscribe() until it succeeds. Polls the flag rather than waiting for a Connected event —
-    // gating subscribe on Connected has been observed to hang forever with esp-idf-svc. It must
-    // run on a different thread than the one calling `connection.next()`. The first attempts
-    // after boot/disconnect are expected to fail with ESP_FAIL until the connection is up. ---
-    {
-        let filter = format!("{}/+", app_config.topic_relay_prefix);
-        let relay_bits = relay_bits.clone();
-        let status_tx = status_tx.clone();
-        thread::spawn(move || {
-            let mut warned = false;
-            loop {
-                if !subscribed.load(Ordering::Relaxed) {
-                    match client.lock().unwrap().subscribe(&filter, QoS::AtLeastOnce) {
-                        Ok(_) => {
-                            log::info!("Subscribed to {filter}");
-                            subscribed.store(true, Ordering::Relaxed);
-                            warned = false;
-                            let _ = status_tx.send(Status {
-                                relays: relay_bits.load(Ordering::Relaxed),
-                                relay: None,
-                                reason: "connected",
-                            });
-                        }
-                        Err(e) if !warned => {
-                            log::warn!("Failed to subscribe to {filter}: {e:?}, retrying...");
-                            warned = true;
-                        }
-                        Err(_) => {}
-                    }
-                }
-                thread::sleep(Duration::from_millis(SUBSCRIBE_RETRY_MS));
-            }
-        });
-    }
-
-    // --- Heartbeat thread: periodically republishes current state ---
-    {
-        let relay_bits = relay_bits.clone();
-        let status_tx = status_tx.clone();
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_secs(HEARTBEAT_SECS));
-            let _ = status_tx.send(Status {
-                relays: relay_bits.load(Ordering::Relaxed),
-                relay: None,
-                reason: "heartbeat",
-            });
-        });
-    }
-
-    // --- Main loop: sole owner of the relay pins; applies commands as they arrive. ---
-    while let Ok(Command { relay, action }) = cmd_rx.recv() {
+/// Sole owner of the relay pins: applies commands as they arrive and reports each change.
+async fn drive_relays(mut relays: Relays<'_>, shared: &Shared) -> anyhow::Result<()> {
+    loop {
+        let Command { relay, action } = shared.commands.receive().await;
         let bit = 1u8 << (relay - 1);
-        let bits = relay_bits.load(Ordering::Relaxed);
+        let bits = shared.relay_bits.get();
         let on = match action {
             Action::On => true,
             Action::Off => false,
@@ -343,26 +367,87 @@ fn main() -> anyhow::Result<()> {
         };
         set_relay(&mut relays[(relay - 1) as usize], on)?;
         let bits = if on { bits | bit } else { bits & !bit };
-        relay_bits.store(bits, Ordering::Relaxed);
+        shared.relay_bits.set(bits);
         log::info!("Relay {relay} -> {}", if on { "on" } else { "off" });
-        let _ = status_tx.send(Status {
-            relays: bits,
-            relay: Some(relay),
-            reason: action.reason(),
-        });
+        shared
+            .statuses
+            .send(shared.snapshot(Some(relay), action.reason()))
+            .await;
     }
+}
 
-    // Unreachable in practice (the drainer thread holds `cmd_tx` forever).
-    Ok(())
+/// The only caller of `subscribe()` and `publish()`. While not subscribed (boot, or after a
+/// disconnect) it retries `subscribe("<prefix>/+")` every SUBSCRIBE_RETRY_MS. The first attempts
+/// are expected to fail until the connection is up. Subscribe is not gated on a `Connected` event;
+/// that has been seen to hang with esp-idf-svc. Meanwhile it publishes every queued status and
+/// the heartbeat.
+async fn publish_loop(
+    client: &mut EspAsyncMqttClient,
+    shared: &Shared,
+    timers: &EspTaskTimerService,
+) -> anyhow::Result<()> {
+    let filter = format!("{}/+", CONFIG.topic_relay_prefix);
+    let mut heartbeat = timers.timer_async()?;
+    heartbeat.every(Duration::from_secs(HEARTBEAT_SECS))?;
+    let mut retry = timers.timer_async()?;
+    let mut subscribed = false;
+    let mut warned = false;
+
+    loop {
+        if !subscribed {
+            // Forget disconnects from before this attempt; a later one must trigger a resubscribe.
+            shared.disconnected.reset();
+            match client.subscribe(&filter, QoS::AtLeastOnce).await {
+                Ok(_) => {
+                    log::info!("Subscribed to {filter}");
+                    log::info!("Main task stack headroom: {} bytes", stack_headroom());
+                    subscribed = true;
+                    warned = false;
+                    // Replace a retained "offline" Last Will from an earlier drop, then announce
+                    // the current state.
+                    publish(client, CONFIG.topic_availability, AVAILABILITY_ONLINE, true).await;
+                    publish_status(client, &shared.snapshot(None, "connected")).await;
+                }
+                Err(e) if !warned => {
+                    log::warn!("Failed to subscribe to {filter}: {e:?}, retrying...");
+                    warned = true;
+                }
+                Err(_) => {}
+            }
+        }
+
+        let waiting_for_disconnect = subscribed;
+        let wake = async {
+            if waiting_for_disconnect {
+                shared.disconnected.wait().await;
+                Ok(())
+            } else {
+                retry.after(Duration::from_millis(SUBSCRIBE_RETRY_MS)).await
+            }
+        };
+        let event = select3(shared.statuses.receive(), heartbeat.tick(), wake).await;
+
+        match event {
+            Either3::First(status) => publish_status(client, &status).await,
+            Either3::Second(tick) => {
+                tick?;
+                publish_status(client, &shared.snapshot(None, "heartbeat")).await;
+            }
+            Either3::Third(woken) => {
+                woken?;
+                subscribed = false;
+            }
+        }
+    }
 }
 
 /// Brings the station up: associates with the AP if needed, then waits for an IP. Each step
 /// times out after ~15s inside esp-idf-svc.
-fn connect_wifi(wifi: &mut BlockingWifi<EspWifi<'static>>) -> anyhow::Result<()> {
+async fn connect_wifi(wifi: &mut AsyncWifi<EspWifi<'static>>) -> anyhow::Result<()> {
     if !wifi.is_connected()? {
-        wifi.connect()?;
+        wifi.connect().await?;
     }
-    wifi.wait_netif_up()?;
+    wifi.wait_netif_up().await?;
     Ok(())
 }
 
@@ -378,7 +463,7 @@ fn set_relay(pin: &mut PinDriver<'_, Output>, on: bool) -> anyhow::Result<()> {
 /// Publishes a small JSON status payload, e.g.
 /// {"relays":["on","off"],"relay":1,"reason":"switch_on"} or
 /// {"relays":["on","off"],"relay":null,"reason":"heartbeat"}.
-fn publish_status(client: &Mutex<EspMqttClient<'_>>, topic_status: &str, status: &Status) {
+async fn publish_status(client: &mut EspAsyncMqttClient, status: &Status) {
     let relays = (0..RELAY_COUNT)
         .map(|i| if status.relays & (1 << i) != 0 { r#""on""# } else { r#""off""# })
         .collect::<Vec<_>>()
@@ -391,22 +476,20 @@ fn publish_status(client: &Mutex<EspMqttClient<'_>>, topic_status: &str, status:
     // Retained, so a client that subscribes later gets the current state at once. Rejections
     // aren't retained: a new subscriber shouldn't be shown an old error.
     let retain = !status.reason.starts_with("rejected_");
-    if let Err(e) =
-        client
-            .lock()
-            .unwrap()
-            .publish(topic_status, QoS::AtLeastOnce, retain, payload.as_bytes())
-    {
-        log::warn!("Failed to publish status: {e:?}");
-    }
+    publish(client, CONFIG.topic_status, &payload, retain).await;
 }
 
-fn publish_retained(client: &Mutex<EspMqttClient<'_>>, topic: &str, payload: &str) {
+async fn publish(client: &mut EspAsyncMqttClient, topic: &str, payload: &str, retain: bool) {
     if let Err(e) = client
-        .lock()
-        .unwrap()
-        .publish(topic, QoS::AtLeastOnce, true, payload.as_bytes())
+        .publish(topic, QoS::AtLeastOnce, retain, payload.as_bytes())
+        .await
     {
         log::warn!("Failed to publish {topic}: {e:?}");
     }
+}
+
+/// Bytes of the current task's stack that have never been used (ESP-IDF counts in bytes).
+fn stack_headroom() -> u32 {
+    // SAFETY: a null handle means "the calling task", which always exists.
+    unsafe { esp_idf_svc::sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) }
 }

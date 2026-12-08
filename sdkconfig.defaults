@@ -1,0 +1,5 @@
+# main.rs runs every task (WiFi watchdog, MQTT pump, relays, publisher) under one block_on on the
+# main task, so it needs a larger stack than ESP-IDF's 3.5 KiB default. The firmware logs the
+# unused headroom after each MQTT subscribe ("Main task stack headroom"); shrink this if that
+# stays large.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
