@@ -604,6 +604,8 @@ name = "esp32-mqtt-relay"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "embassy-futures",
+ "embassy-sync",
  "embuild",
  "esp-idf-svc",
  "log",
