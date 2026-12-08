@@ -1,6 +1,8 @@
 # BLE configuration: design
 
-Status: design, 2026-12-08. Spike done (`src/bin/ble_spike.rs`, branch `ble-config-spike`).
+Status: phase 1 implemented and tested on the board, 2026-12-08 (`src/ble_config.rs`,
+`src/protocol.rs`, `config_window` in `src/main.rs`); see [Test results](#test-results). The
+spike is on branch `ble-config-spike` (`src/bin/ble_spike.rs`).
 Phase 1 is the firmware in this repo. Phase 2 is the setup screen in
 [esp32-relay-android](https://github.com/bunyawats/esp32-relay-android), which only needs the
 [GATT interface](#gatt-interface) below.
@@ -63,9 +65,9 @@ struct Settings {
 
 - `cfg.toml` stays and becomes the **factory defaults**. Its keys don't change: `mqtt_url`
   (`mqtt://host[:port]`) is parsed into host and port at boot, so existing `cfg.toml` files keep
-  working. The defaults must be valid on their own, or the firmware refuses to start. Step 3 adds
-  `ble_passkey` (6 digits); if it's empty, BLE configuration is disabled, so a build never ships
-  with a guessable default.
+  working. The defaults must be valid on their own, or the firmware refuses to start.
+  `ble_passkey` (6 digits) sets the pairing passkey; if it's empty, BLE configuration is
+  disabled, so a build never ships with a guessable default.
 - Saved settings live in NVS, namespace `relaycfg`, key `settings_v1` (the format version is in
   the key name), as one JSON object holding **only the overridden fields** (the same
   `SettingsPatch` the BLE `settings` write uses). A field nobody changed keeps following the
@@ -96,11 +98,14 @@ Closes when:
 - no phone has been connected for 5 minutes and the board is healthy. While the board is still
   unhealthy, an auto-opened window stays open.
 
-While it's open, the LED on GPIO23 (unused so far) blinks at 1 Hz, and stays on while a phone is
-connected. The relays and MQTT keep working throughout.
+While it's open, the LED on GPIO23 blinks at 1 Hz, and stays on while a phone is connected. While
+it's closed, the LED lights only while IO0 is held, as feedback that the press registered. (GPIO23
+comes from the ESPHome device page and isn't confirmed on this board yet.) The relays and MQTT
+keep working throughout.
 
 Advertising name: `relay-setup-XXXX`, where `XXXX` is the last two bytes of the WiFi MAC (this
-board: `relay-setup-7740`), so two boards can be told apart.
+board: `relay-setup-7740`), so two boards can be told apart. The same name is set as the GAP
+device name, which a connected client reads (NimBLE's default is `nimble`).
 
 ## GATT interface
 
@@ -175,18 +180,23 @@ ESP-IDF error). The app subscribes to `result` before writing `settings`.
 
 - **Boot**: load `Settings` (defaults, then NVS) before WiFi; everything that read `CONFIG` takes
   `&Settings`.
-- **New task `config_window`** joins the existing four (nest `select4` inside a `select`). It
-  watches the IO0 button (async GPIO wait plus a 3 s hold timer) and the health flags, opens and
-  closes BLE, blinks the LED, and handles saves: validate, write NVS, notify `result`, wait
-  `restart_ms`, `esp_restart()`.
-- **Health flags**: `wifi_watchdog` and `publish_loop` set `Cell<bool>`s in `Shared` (WiFi up,
-  subscribed) that `config_window` reads. `info` is refreshed from them on each connect.
-- **BLE callbacks run on the NimBLE host thread**, not the main task, so they only copy the
-  written bytes into a `Channel<CriticalSectionRawMutex, _, 2>` (`try_send`, never block). This
-  is the one cross-thread channel; the existing ones stay `NoopRawMutex`.
-- **Opening and closing**: `BLEDevice::take()` once; to close, `BLEDevice::deinit()`; to reopen,
-  `BLEDevice::init()` and restart advertising, as in esp32-nimble's `ble_start_stop` example.
-  Whether deinit returns the ~40 KB of heap needs measuring.
+- **New task `config_window`** joins the existing four (`select4` nested inside a `select`). It
+  wakes every 100 ms to poll IO0 (30 low readings in a row open the window) and the health
+  flags, drives the LED, opens and closes BLE, and handles saves: parse, validate and write NVS
+  (`SettingsStore::save`), notify `result`, wait `restart_ms`, `esp_restart()`. Polling was
+  simpler than an async GPIO wait plus a hold timer, and 100 ms costs nothing measurable.
+- **Health flags**: `wifi_watchdog` (WiFi up, IP) and `publish_loop` (subscribed) set `Cell`s in
+  `Shared` that `config_window` reads. `info` is refreshed from them on open and on each connect.
+- **BLE callbacks run on the NimBLE host thread**, not the main task, so they only send a
+  `BleEvent` (`Connected`, `Disconnected`, `Write(bytes)`) into a static
+  `Channel<CriticalSectionRawMutex, _, 4>` with `try_send`, never blocking. This is the one
+  cross-thread channel; the others stay `NoopRawMutex`. The JSON lives in `src/protocol.rs`,
+  which has no ESP-IDF imports, so its tests run in `host-tests/`.
+- **Opening and closing**: NimBLE starts (`BLEDevice::take()`) on the first open and then stays
+  running. Closing stops advertising and disconnects any client; reopening starts advertising
+  again. This differs from the original plan (`BLEDevice::deinit()` on close): it's simpler and
+  avoids re-registering the service, at the cost of keeping the ~40 KB once the window has been
+  opened. Revisit if heap gets tight.
 - **NVS**: `EspDefaultNvsPartition` is `Clone`; the same partition feeds WiFi, NimBLE bonds and
   `EspNvs<_>` for `relaycfg`.
 
@@ -207,7 +217,49 @@ On top of the checklist in `CLAUDE.md`:
 7. Window timeout: closes after 5 minutes idle; free heap returns to its pre-BLE level.
 8. Stack headroom of the main task and the NimBLE host task (`uxTaskGetStackHighWaterMark`).
 
-Until the Android screen exists, use nRF Connect to drive the GATT interface.
+Until the Android screen exists, drive the GATT interface from a Mac with `tools/ble_config.py`
+(`uv run tools/ble_config.py scan|info|set '<json>'`). macOS asks for the passkey on the first
+connect.
+
+### Test results
+
+On 2026-12-08, with the firmware from this branch:
+
+| Test | Result |
+|---|---|
+| Boot with nothing saved | `Settings (Defaults)`, MQTT subscribed in ~5.6 s |
+| Hold IO0 for 3 s | Window opened, advertised as `relay-setup-7740` |
+| Pair (Android nRF Connect and macOS) | Passkey asked once, bonded |
+| Read `info` | Correct; no password |
+| Write `{"mqtt_port":0}` | `rejected`, field `mqtt_port`; nothing saved |
+| Write `{"mqtt_client_id":"esp32-relay-ble"}` (36 bytes, MTU 256, from the Mac) | `saved`; restarted and came back `Settings (Saved)` with the new ID, subscribed in ~5.6 s |
+| Relays and MQTT with the window open | Unaffected |
+| Main task stack headroom | 10,564 bytes (11.7 KB before this task) |
+
+| GAP device name after connecting (Mac) | `relay-setup-7740` (was NimBLE's default `nimble`) |
+
+Found on the board:
+
+- **Every merged flash erases the board's bonds** (they're in NVS), but the phone or Mac keeps
+  its half. Its next connect fails ("Peer removed pairing information" on macOS) until the user
+  forgets the board in the OS Bluetooth settings, then it pairs again with the passkey. The
+  Android app should explain this when pairing fails.
+- **A failed connection attempt silently stopped advertising.** esp32-nimble ignores a
+  `CONNECT` event with a non-zero status, and NimBLE has already stopped advertising for that
+  attempt, so the window stayed open but invisible. `config_window` now checks once a second
+  while no client is connected and restarts advertising (`BleConfig::keep_advertising`, which
+  logs `BLE advertising had stopped; restarted it`). Not yet seen firing on the board.
+- The button is only watched once `run` starts, after the first WiFi connect attempt (about 5 s
+  after power-on); a hold before that is missed. Holding IO0 during power-on enters download
+  mode instead.
+
+Not yet tested: auto-open after 3 minutes unhealthy, the 5-minute idle close, changing
+`mqtt_host`, a long write at the default MTU of 23, the NimBLE host task's stack, and free heap.
+
+With nRF Connect on Android, the first (15-byte) write arrived, but nothing afterwards did, not
+even an MTU request, until the phone disconnected; the board kept treating the phone as
+connected. The Mac's writes went through on the same firmware, so this looks phone-side, but the
+Android app should be tested against it (request an MTU first, and check long writes).
 
 ## Plan
 
@@ -218,9 +270,9 @@ Until the Android screen exists, use nRF Connect to drive the GATT interface.
    validation, `mqtt_url` parsing, unit tests in `host-tests/`) and `src/settings_store.rs` (NVS
    load and save). No BLE yet. Verify that defaults-only boots behave as before, and that a saved
    override is used.
-3. **Configuration window and GATT service** (PR 3): `config_window`, the IO0 button, the LED, the
-   service above, auto-open. Remove `src/bin/ble_spike.rs`. Update the README (how to reconfigure)
-   and this doc's status.
+3. **Configuration window and GATT service** (PR 3, done): `config_window`, the IO0 button, the
+   LED, the service above, auto-open, `tools/ble_config.py`. Update the README (how to
+   reconfigure) and this doc's status.
 4. **Phase 2, Android**: scan by service UUID, connect, pair (the user types the passkey), read
    `info`, edit, subscribe to `result`, write `settings`. Android 12+ needs the
    `BLUETOOTH_SCAN` and `BLUETOOTH_CONNECT` runtime permissions. Request an MTU of 247; writes

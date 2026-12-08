@@ -30,8 +30,8 @@ Stack: Rust `std` on ESP-IDF (`esp-idf-svc` 0.54, ESP-IDF v5.5.6). `rust-toolcha
 `espup install --toolchain-version 1.98.1.0 --name esp-1.98 --targets esp32`. `.cargo/config.toml`
 pins target `xtensa-esp32-espidf`, the `ldproxy` linker, `build-std` and `ESP_IDF_VERSION`. For a different chip, change `target` and `MCU` there together.
 
-Keep ESP-IDF at v5.5.6 or later with esp-idf-svc 0.54. Below 5.4, enabling NimBLE (planned in
-`docs/ble-config.md`) fails inside esp-idf-svc's own BLE wrapper. On 5.4.5, esp-idf-svc leaves the
+Keep ESP-IDF at v5.5.6 or later with esp-idf-svc 0.54. Below 5.4, enabling NimBLE (used for BLE
+configuration, `docs/ble-config.md`) fails inside esp-idf-svc's own BLE wrapper. On 5.4.5, esp-idf-svc leaves the
 new WiFi task stack size at 0, so WiFi fails at boot with `ESP_ERR_NO_MEM`. After changing
 `ESP_IDF_VERSION`, run `cargo clean` once: the old CMake cache in `target/` breaks the build.
 
@@ -50,7 +50,7 @@ fail once in `ensurepip`; rerunning the build fixes it. Older envs lose their in
 use the newest env for esptool.
 
 Host unit tests live in `host-tests/`, a small crate that pulls plain-Rust firmware modules (no
-ESP-IDF imports, currently `src/settings.rs`) in with `#[path]` and runs their `#[cfg(test)]`
+ESP-IDF imports, currently `src/settings.rs` and `src/protocol.rs`) in with `#[path]` and runs their `#[cfg(test)]`
 tests on the Mac. `cargo test` in the repo root can't work (Xtensa target). Run them with
 `cd host-tests && cargo +stable test --target "$(rustc +stable -vV | sed -n 's/^host: //p')"`;
 the `--target` overrides the repo's Xtensa target. For everything else, flash the board and drive it with `mosquitto_pub`/`mosquitto_sub` (the README has the
@@ -68,6 +68,11 @@ commands). After changing the tasks in `main.rs`, run the full check on the boar
    publishes `offline` after about 22s, and the board should be back about 15s after the WiFi.
 5. Read `Main task stack headroom` on serial after a resubscribe.
 
+After changing BLE configuration, also hold IO0 for 3s and drive the service from the Mac with
+`uv run tools/ble_config.py info` and `set '<json>'` (macOS asks for the passkey on first
+connect): check a rejected value and a saved one that restarts the board. nRF Connect on Android
+stopped delivering writes after the first one in testing, so prefer the script.
+
 If the board can't resolve the broker (`getaddrinfo() returns 202`), check
 `scutil --get LocalHostName` on the broker Mac first. macOS sometimes renames it to
 `mqtt-broker-2`, which breaks `mqtt-broker.local`.
@@ -80,19 +85,23 @@ saved in NVS (namespace `relaycfg`, key `settings_v1`, JSON holding only the cha
 top of them at boot, and `main.rs` runs with the resulting `Settings`, not `CONFIG`. The
 defaults must pass `Settings::validate` or `main` refuses to start; an invalid saved value is
 logged and ignored. A merged-image flash erases NVS. Topics still come straight from `CONFIG`.
+`ble_passkey` (6 digits) enables the BLE configuration window; empty disables it. Never commit a
+real passkey: it lives only in the gitignored `cfg.toml`.
 The section name `[esp32-mqtt-relay]` must match the crate name. `topic_status` must not be under
 `topic_relay_prefix/`, because the device subscribes to `<prefix>/+`.
 
 ## Architecture (`src/main.rs`)
 
 `main` sets every relay off before WiFi starts, then runs everything under one
-`esp_idf_svc::hal::task::block_on` on the main task, as four cooperative tasks joined with
-`embassy_futures::select4`. There are no application threads, `Arc`s, `Mutex`es or atomics: the
-tasks share a `Shared` struct of `Cell`s and `embassy-sync` `NoopRawMutex` channels. The main
+`esp_idf_svc::hal::task::block_on` on the main task, as five cooperative tasks (`select4` nested
+in `embassy_futures::select`). There are no application threads, `Arc`s, `Mutex`es or atomics:
+the tasks share a `Shared` struct of `Cell`s and `embassy-sync` `NoopRawMutex` channels. The one
+exception is `BLE_EVENTS` in `src/ble_config.rs`, a `CriticalSectionRawMutex` channel, because
+NimBLE's callbacks run on its own host thread. The main
 task's stack is set to 16 KiB in `sdkconfig.defaults` (the ESP-IDF default of 3.5 KiB is too
 small); the firmware logs the unused headroom after each subscribe. On 2026-12-08 about 11.7 KB
-stayed unused through broker restarts and a WiFi drop, so don't go below about 10 KiB without
-measuring again. If any task returns an error,
+stayed unused through broker restarts and a WiFi drop, and 10.5 KB once `config_window` was
+added, so don't shrink the stack without measuring again. If any task returns an error,
 `main` logs it and restarts the board after 5s (esp-idf-sys ignores `main`'s return value, so
 returning would leave the board powered but no longer handling MQTT).
 
@@ -116,7 +125,16 @@ returning would leave the board powered but no longer handling MQTT).
 - **`wifi_watchdog`** owns the `AsyncWifi` after boot. esp-idf-svc doesn't reconnect the station
   by itself, so it sleeps until a WiFi event (or 5s at most), checks `is_up()` and reconnects if
   needed, waiting 5s between failed attempts. It never touches the relays. A failed connect at
-  boot is logged and left to the watchdog instead of aborting `main`.
+  boot is logged and left to the watchdog instead of aborting `main`. It also mirrors WiFi state
+  and the IP into `Shared` for `config_window`.
+- **`config_window`** is the BLE configuration window (`docs/ble-config.md`). Every 100ms it polls
+  IO0 (held 3s opens the window), checks health (unhealthy for 3 min also opens it), drives the
+  LED on GPIO23 and closes the window after 5 min idle once healthy. It handles `BleEvent`s from
+  `BLE_EVENTS`; a valid `settings` write is saved with `SettingsStore::save`, reported on
+  `result`, and the board restarts. NimBLE starts on the first open and is never deinitialized;
+  closing only stops advertising and disconnects. NimBLE callbacks must only `try_send` into
+  `BLE_EVENTS`; never lock the characteristic being written from inside its `on_write`. The JSON is
+  in `src/protocol.rs` (host-tested).
 
 `Cargo.toml` depends on `embassy-sync` 0.9 directly, while esp-idf-hal 0.48 still uses 0.8, so the
 build has both. Their types are distinct, so don't pass this crate's channels or signals to

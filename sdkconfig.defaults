@@ -3,3 +3,12 @@
 # unused headroom after each MQTT subscribe ("Main task stack headroom"); shrink this if that
 # stays large.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+
+# BLE configuration window (docs/ble-config.md): NimBLE host instead of Bluedroid, per
+# esp32-nimble's README. Needs ESP-IDF >= 5.4 with esp-idf-svc 0.54 (see CLAUDE.md).
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLE_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=n
+CONFIG_BT_NIMBLE_ENABLED=y
+# Keep bonds across restarts, so a paired phone doesn't need the passkey every time.
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
