@@ -56,7 +56,8 @@ The section name `[esp32-mqtt-relay]` must match the crate name. `topic_status` 
 tasks share a `Shared` struct of `Cell`s and `embassy-sync` `NoopRawMutex` channels. The main
 task's stack is set to 16 KiB in `sdkconfig.defaults` (the ESP-IDF default of 3.5 KiB is too
 small); the firmware logs the unused headroom after each subscribe. If any task returns an error,
-`main` returns it.
+`main` logs it and restarts the board after 5s (esp-idf-sys ignores `main`'s return value, so
+returning would leave the board powered but no longer handling MQTT).
 
 - **`drive_relays`** is the only owner of the relay `PinDriver`s. It receives each `Command` from
   the `commands` channel, applies it, mirrors state into the `relay_bits` `Cell<u8>` bitmask
