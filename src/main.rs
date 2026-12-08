@@ -57,6 +57,9 @@ const WIFI_CHECK_SECS: u64 = 5;
 /// microseconds, so these only matter for bursts.
 const COMMAND_QUEUE: usize = 8;
 const STATUS_QUEUE: usize = 8;
+/// After a fatal error, wait this long before restarting, so a fault that repeats on every boot
+/// doesn't restart the board in a tight loop.
+const RESTART_DELAY_SECS: u64 = 5;
 
 #[derive(Clone, Copy, Debug)]
 enum Action {
@@ -162,6 +165,20 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
+    // Past the config checks, any failure restarts the board. esp-idf-sys ignores main's return
+    // value, so returning would leave the board powered but no longer handling MQTT. The relays
+    // are already off by then: their pins are reset when `start` drops the drivers.
+    let e = start()
+        .err()
+        .unwrap_or_else(|| anyhow::anyhow!("tasks stopped without an error"));
+    log::error!("Fatal: {e:?}, restarting in {RESTART_DELAY_SECS}s");
+    std::thread::sleep(Duration::from_secs(RESTART_DELAY_SECS));
+    // SAFETY: esp_restart has no preconditions and does not return.
+    unsafe { esp_idf_svc::sys::esp_restart() }
+}
+
+/// Sets up the relays and WiFi, then runs the tasks. Only returns on a failure.
+fn start() -> anyhow::Result<()> {
     let peripherals = Peripherals::take()?;
 
     // --- Relays: driven to "off" before anything else (WiFi can take seconds) so a load never
