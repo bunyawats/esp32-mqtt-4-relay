@@ -24,11 +24,16 @@ side) and `local-mqtt-broker` skill (broker/network side).
 
 ## Build & flash
 
-Stack: Rust `std` on ESP-IDF (`esp-idf-svc` 0.54, ESP-IDF v5.2.2). `rust-toolchain.toml` pins the
+Stack: Rust `std` on ESP-IDF (`esp-idf-svc` 0.54, ESP-IDF v5.5.6). `rust-toolchain.toml` pins the
 `esp-1.98` toolchain (1.98.1.0), because the 1.99.0.0 esp release fails to build `std` for espidf
 (`AT_FDCWD` not found in `libc`). Install it with
 `espup install --toolchain-version 1.98.1.0 --name esp-1.98 --targets esp32`. `.cargo/config.toml`
-pins target `xtensa-esp32-espidf`, the `ldproxy` linker and `build-std`. For a different chip, change `target` and `MCU` there together.
+pins target `xtensa-esp32-espidf`, the `ldproxy` linker, `build-std` and `ESP_IDF_VERSION`. For a different chip, change `target` and `MCU` there together.
+
+Keep ESP-IDF at v5.5.6 or later with esp-idf-svc 0.54. Below 5.4, enabling NimBLE (planned in
+`docs/ble-config.md`) fails inside esp-idf-svc's own BLE wrapper. On 5.4.5, esp-idf-svc leaves the
+new WiFi task stack size at 0, so WiFi fails at boot with `ESP_ERR_NO_MEM`. After changing
+`ESP_IDF_VERSION`, run `cargo clean` once: the old CMake cache in `target/` breaks the build.
 
 ```bash
 . $HOME/export-esp.sh          # espup env; required in every new shell
