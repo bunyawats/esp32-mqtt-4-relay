@@ -49,8 +49,11 @@ esp-idf-sys builds an ESP-IDF Python env under `.embuild/espressif/python_env/` 
 fail once in `ensurepip`; rerunning the build fixes it. Older envs lose their interpreter, so
 use the newest env for esptool.
 
-The repo has no tests, and host `cargo test` doesn't work with this target config. To check
-behavior, flash the board and drive it with `mosquitto_pub`/`mosquitto_sub` (the README has the
+Host unit tests live in `host-tests/`, a small crate that pulls plain-Rust firmware modules (no
+ESP-IDF imports, currently `src/settings.rs`) in with `#[path]` and runs their `#[cfg(test)]`
+tests on the Mac. `cargo test` in the repo root can't work (Xtensa target). Run them with
+`cd host-tests && cargo +stable test --target "$(rustc +stable -vV | sed -n 's/^host: //p')"`;
+the `--target` overrides the repo's Xtensa target. For everything else, flash the board and drive it with `mosquitto_pub`/`mosquitto_sub` (the README has the
 commands). After changing the tasks in `main.rs`, run the full check on the board:
 
 1. Switch each relay with `on`/`off`/`toggle` and ask the user whether it clicked (status only
@@ -72,6 +75,11 @@ If the board can't resolve the broker (`getaddrinfo() returns 202`), check
 ## Configuration
 
 `cfg.toml` (gitignored; copy it from `cfg.toml.example`) is read **at compile time** by `toml-cfg`.
+Its WiFi and MQTT values are the **factory defaults**: `src/settings_store.rs` loads overrides
+saved in NVS (namespace `relaycfg`, key `settings_v1`, JSON holding only the changed fields) on
+top of them at boot, and `main.rs` runs with the resulting `Settings`, not `CONFIG`. The
+defaults must pass `Settings::validate` or `main` refuses to start; an invalid saved value is
+logged and ignored. A merged-image flash erases NVS. Topics still come straight from `CONFIG`.
 The section name `[esp32-mqtt-relay]` must match the crate name. `topic_status` must not be under
 `topic_relay_prefix/`, because the device subscribes to `<prefix>/+`.
 

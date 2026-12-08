@@ -18,6 +18,12 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::timer::{EspAsyncTimer, EspTaskTimerService};
 use esp_idf_svc::wifi::{AsyncWifi, AuthMethod, ClientConfiguration, Configuration, EspWifi};
 
+mod settings;
+mod settings_store;
+
+use settings::Settings;
+use settings_store::SettingsStore;
+
 // --- Config loaded from cfg.toml at build time (see cfg.toml.example) ---
 #[toml_cfg::toml_config]
 pub struct Config {
@@ -164,11 +170,20 @@ fn main() -> anyhow::Result<()> {
             "wifi_ssid is empty — fill in cfg.toml (see cfg.toml.example) before building"
         );
     }
+    // cfg.toml holds the factory defaults; settings saved in NVS override them at boot. The
+    // defaults must be valid on their own, so a bad save can always fall back to them.
+    let defaults = Settings::from_defaults(
+        CONFIG.wifi_ssid,
+        CONFIG.wifi_pass,
+        CONFIG.mqtt_url,
+        CONFIG.mqtt_client_id,
+    )
+    .map_err(|e| anyhow::anyhow!("cfg.toml {e}; fix cfg.toml and rebuild"))?;
 
     // Past the config checks, any failure restarts the board. esp-idf-sys ignores main's return
     // value, so returning would leave the board powered but no longer handling MQTT. The relays
     // are already off by then: their pins are reset when `start` drops the drivers.
-    let e = start()
+    let e = start(&defaults)
         .err()
         .unwrap_or_else(|| anyhow::anyhow!("tasks stopped without an error"));
     log::error!("Fatal: {e:?}, restarting in {RESTART_DELAY_SECS}s");
@@ -178,7 +193,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// Sets up the relays and WiFi, then runs the tasks. Only returns on a failure.
-fn start() -> anyhow::Result<()> {
+fn start(defaults: &Settings) -> anyhow::Result<()> {
     let peripherals = Peripherals::take()?;
 
     // --- Relays: driven to "off" before anything else (WiFi can take seconds) so a load never
@@ -196,6 +211,14 @@ fn start() -> anyhow::Result<()> {
     let nvs = EspDefaultNvsPartition::take()?;
     let timers = EspTaskTimerService::new()?;
 
+    let (settings, source) = SettingsStore::open(nvs.clone())?.load(defaults);
+    log::info!(
+        "Settings ({source:?}): wifi_ssid={:?}, mqtt={}, client_id={:?}",
+        settings.wifi_ssid,
+        settings.mqtt_url(),
+        settings.mqtt_client_id
+    );
+
     let mut wifi = AsyncWifi::wrap(
         EspWifi::new(peripherals.modem, sys_loop.clone(), Some(nvs))?,
         sys_loop,
@@ -203,21 +226,28 @@ fn start() -> anyhow::Result<()> {
     )?;
 
     wifi.set_configuration(&Configuration::Client(ClientConfiguration {
-        ssid: CONFIG
+        // Lengths are already validated, so these conversions can't fail.
+        ssid: settings
             .wifi_ssid
+            .as_str()
             .try_into()
             .map_err(|_| anyhow::anyhow!("wifi_ssid is too long"))?,
-        password: CONFIG
+        password: settings
             .wifi_pass
+            .as_str()
             .try_into()
             .map_err(|_| anyhow::anyhow!("wifi_pass is too long"))?,
-        auth_method: AuthMethod::WPA2Personal,
+        auth_method: if settings.wifi_pass.is_empty() {
+            AuthMethod::None
+        } else {
+            AuthMethod::WPA2Personal
+        },
         ..Default::default()
     }))?;
 
     // Everything below runs as cooperative tasks on this (main) task's stack. Its size is set in
     // sdkconfig.defaults; the default 3.5 KiB is too small.
-    block_on(run(&mut wifi, relays, &timers))
+    block_on(run(&mut wifi, relays, &timers, &settings))
 }
 
 /// Starts WiFi and MQTT, then runs the four tasks until one of them fails.
@@ -225,6 +255,7 @@ async fn run(
     wifi: &mut AsyncWifi<EspWifi<'static>>,
     relays: Relays<'_>,
     timers: &EspTaskTimerService,
+    settings: &Settings,
 ) -> anyhow::Result<()> {
     wifi.start().await?;
     match connect_wifi(wifi).await {
@@ -233,7 +264,7 @@ async fn run(
     }
 
     let mqtt_config = MqttClientConfiguration {
-        client_id: Some(CONFIG.mqtt_client_id),
+        client_id: Some(&settings.mqtt_client_id),
         keep_alive_interval: Some(Duration::from_secs(MQTT_KEEP_ALIVE_SECS)),
         lwt: Some(LwtConfiguration {
             topic: CONFIG.topic_availability,
@@ -243,7 +274,8 @@ async fn run(
         }),
         ..Default::default()
     };
-    let (mut client, mut connection) = EspAsyncMqttClient::new(CONFIG.mqtt_url, &mqtt_config)?;
+    let mqtt_url = settings.mqtt_url();
+    let (mut client, mut connection) = EspAsyncMqttClient::new(&mqtt_url, &mqtt_config)?;
 
     let shared = Shared::new();
     let wifi_timer = timers.timer_async()?;

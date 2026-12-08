@@ -12,6 +12,8 @@ embassy-sync = "0.9"
 log = "0.4.35"
 anyhow = "1.0.105"
 toml-cfg = "0.2.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
 
 [build-dependencies]
 embuild = "0.33.7"
