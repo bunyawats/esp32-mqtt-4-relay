@@ -154,10 +154,15 @@ esptool and a patched `serial.Serial.write`. The global `esp32-rust-idf` skill
 ```bash
 espflash save-image --chip esp32 --merge --flash-size 4mb \
   target/xtensa-esp32-espidf/release/esp32-mqtt-relay merged.bin
-E=.embuild/espressif/python_env/idf5.2_py3.14_env/bin
+E=$(ls -d .embuild/espressif/python_env/idf5.2_py3.*_env/bin | tail -1)
 CHUNK=128 GAP=0.02 $E/python esptool_gapped.py --chip esp32 -p <port> -b 115200 \
   --before no_reset --after no_reset write_flash 0x0 merged.bin
 ```
+
+`E` picks the newest ESP-IDF Python env. The build creates one for each Python version it runs
+under, and an older env stops working when Homebrew removes its Python (on 2026-12-08 the
+`py3.14` env had no interpreter left and `py3.15` worked). If `$E/python` is missing, run a
+`cargo build` to create the env for the current `python3`.
 
 A 4 MB merged image takes about 4 minutes this way. `CHUNK=256 GAP=0.005` (about 2 minutes)
 worked on 2026-10-08, but on 2026-12-02 it failed twice partway through with `The chip stopped
