@@ -12,7 +12,9 @@ Android app written in Rust: [bunyawats/esp32-relay-android](https://github.com/
 
 All relays are driven **off** at boot, before WiFi even starts, and stay off until a command
 arrives. Losing the broker or WiFi never changes relay state: the device retries WiFi every 5s
-and reconnects/resubscribes to MQTT on its own. Commands sent while it's offline are lost.
+and reconnects/resubscribes to MQTT on its own. Commands sent while it's offline are lost. If the
+firmware hits an error it can't recover from, it logs it and restarts the board after 5 s, so the
+relays switch off and the device starts fresh.
 
 ## Prerequisites
 
@@ -147,6 +149,45 @@ for relay in 1 2; do
   mosquitto_pub -h your-broker-host.local -t esp32/relay/$relay -m off; sleep 4
 done
 ```
+
+## How it works
+
+The firmware runs as four async tasks on ESP-IDF's main task, under one
+`esp_idf_svc::hal::task::block_on` joined with `embassy_futures::select4`. There are no
+application threads and no locks: the tasks take turns on one stack and talk through
+`embassy-sync` channels and a signal.
+
+```text
+              MQTT broker
+               │      ▲
+   messages    │      │  subscribe / publish
+               ▼      │
+   pump_connection   publish_loop ◄─── statuses ───┐
+       │      │           ▲                        │
+       │      └─ disconnected (signal) ┘           │
+       │                                           │
+       └──── commands ────► drive_relays ──────────┘
+                                │
+                          GPIO16 / GPIO17
+
+   wifi_watchdog: keeps the WiFi station connected (separate, touches nothing else)
+```
+
+| Task | Job |
+|---|---|
+| `pump_connection` | Reads every MQTT event as it arrives. It turns relay messages into commands, or into `rejected_*` statuses for bad input, and signals `publish_loop` on a disconnect. It never waits on the client or a full queue: the MQTT client stalls if its events aren't read ([esp-rs/esp-idf-svc#441](https://github.com/esp-rs/esp-idf-svc/issues/441)). |
+| `drive_relays` | The only owner of the relay pins. It applies each command and queues a status with the new relay state. |
+| `publish_loop` | The only caller of `subscribe()` and `publish()`. Until it's subscribed (at boot, or after a disconnect) it retries `subscribe("<prefix>/+")` every 500 ms. Each time that succeeds, it publishes `online` and a `connected` status. It also publishes every queued status and the 30 s heartbeat. |
+| `wifi_watchdog` | Sleeps until a WiFi event or 5 s at most, and reconnects the station when it's down. esp-idf-svc doesn't reconnect it by itself. |
+
+If any task returns an error, `main` restarts the board (see above). The main task's stack is
+16 KiB (`sdkconfig.defaults`; ESP-IDF's 3.5 KiB default is too small), and the firmware logs the
+unused part after each subscribe as `Main task stack headroom`. On the board, about 11.7 KB
+stayed unused through broker restarts and a WiFi drop.
+
+Measured recovery on the board (2026-12-08): after a broker restart the device was subscribed again
+within about 15 s, and after a WiFi outage it was back about 15 s after the WiFi returned. Neither
+needed a reboot, and relay state was kept both times.
 
 ## Notes / next steps
 
