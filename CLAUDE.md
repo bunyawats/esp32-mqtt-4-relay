@@ -86,7 +86,8 @@ top of them at boot, and `main.rs` runs with the resulting `Settings`, not `CONF
 defaults must pass `Settings::validate` or `main` refuses to start; an invalid saved value is
 logged and ignored. A merged-image flash erases NVS. Topics still come straight from `CONFIG`.
 `ble_passkey` (6 digits) enables the BLE configuration window; empty disables it. Never commit a
-real passkey: it lives only in the gitignored `cfg.toml`.
+real passkey: it lives only in the gitignored `cfg.toml`. `ble_auto_open_secs` (default 180,
+0 = off) is how long WiFi or MQTT must be down before the window opens by itself.
 The section name `[esp32-mqtt-relay]` must match the crate name. `topic_status` must not be under
 `topic_relay_prefix/`, because the device subscribes to `<prefix>/+`.
 
@@ -128,8 +129,8 @@ returning would leave the board powered but no longer handling MQTT).
   boot is logged and left to the watchdog instead of aborting `main`. It also mirrors WiFi state
   and the IP into `Shared` for `config_window`.
 - **`config_window`** is the BLE configuration window (`docs/ble-config.md`). Every 100ms it polls
-  IO0 (held 3s opens the window), checks health (unhealthy for 3 min also opens it), drives the
-  LED on GPIO23 and closes the window after 5 min idle once healthy. It handles `BleEvent`s from
+  IO0 (held 3s opens the window), checks health (unhealthy for `ble_auto_open_secs`, 3 min by
+  default, also opens it), drives the LED on GPIO23 and closes the window after 5 min idle once healthy. It handles `BleEvent`s from
   `BLE_EVENTS`; a valid `settings` write is saved with `SettingsStore::save`, reported on
   `result`, and the board restarts. NimBLE starts on the first open and is never deinitialized;
   closing only stops advertising and disconnects. NimBLE callbacks must only `try_send` into

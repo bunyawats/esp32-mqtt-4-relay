@@ -18,3 +18,6 @@ topic_availability = "esp32/relay_online"
 # Six digits a phone must type to pair with the BLE configuration window (hold IO0 for 3 s, see
 # docs/ble-config.md). Empty disables BLE configuration. Pick your own; don't reuse an example.
 ble_passkey = ""
+# Seconds without WiFi or MQTT before the configuration window opens by itself, so a bad saved
+# setting can be fixed without reaching the button. 0 turns auto-open off (IO0 still works).
+ble_auto_open_secs = 180
