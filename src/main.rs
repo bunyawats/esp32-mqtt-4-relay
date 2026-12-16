@@ -52,6 +52,10 @@ pub struct Config {
     /// disables BLE configuration.
     #[default("")]
     ble_passkey: &'static str,
+    /// Seconds WiFi or MQTT must be down before the configuration window opens by itself. 0 turns
+    /// auto-open off (the IO0 button still works).
+    #[default(180)]
+    ble_auto_open_secs: u32,
 }
 
 // --- Firmware behavior constants ---
@@ -80,8 +84,6 @@ const RESTART_DELAY_SECS: u64 = 5;
 const WINDOW_TICK_MS: u64 = 100;
 /// IO0 held this many ticks (3 s) opens the window.
 const BUTTON_HOLD_TICKS: u32 = 30;
-/// WiFi or MQTT down this long opens the window by itself.
-const AUTO_OPEN_AFTER: Duration = Duration::from_secs(180);
 /// An open window with no phone connected closes after this long, once the board is healthy.
 const WINDOW_IDLE_CLOSE: Duration = Duration::from_secs(300);
 /// LED half-period while the window is open and no phone is connected (5 ticks = 1 Hz blink).
@@ -294,6 +296,8 @@ fn start(defaults: &Settings, passkey: Option<u32>) -> anyhow::Result<()> {
         settings: &settings,
         saved: source == Source::Saved,
         passkey,
+        auto_open_after: (CONFIG.ble_auto_open_secs > 0)
+            .then(|| Duration::from_secs(CONFIG.ble_auto_open_secs.into())),
         button,
         led,
     };
@@ -614,6 +618,8 @@ struct ConfigWindow<'a> {
     saved: bool,
     /// None when `ble_passkey` is empty: the window never opens.
     passkey: Option<u32>,
+    /// WiFi or MQTT down this long opens the window by itself (`ble_auto_open_secs`). None: never.
+    auto_open_after: Option<Duration>,
     button: PinDriver<'a, Input>,
     led: PinDriver<'a, Output>,
 }
@@ -626,7 +632,7 @@ struct OpenWindow {
 }
 
 /// The BLE configuration window (docs/ble-config.md). It opens when IO0 is held for 3 s, or by
-/// itself when WiFi or MQTT has been down for AUTO_OPEN_AFTER, and closes after
+/// itself when WiFi or MQTT has been down for `ble_auto_open_secs`, and closes after
 /// WINDOW_IDLE_CLOSE without a phone once the board is healthy. A valid write to `settings` is
 /// saved to NVS and the board restarts with it. Relays and MQTT keep running throughout.
 async fn config_window(
@@ -697,7 +703,8 @@ async fn config_window(
                         let reason = if held_ticks == BUTTON_HOLD_TICKS {
                             Some(WindowReason::Button)
                         } else if unhealthy_since
-                            .is_some_and(|since| now - since >= AUTO_OPEN_AFTER)
+                            .zip(w.auto_open_after)
+                            .is_some_and(|(since, after)| now - since >= after)
                         {
                             Some(WindowReason::Auto)
                         } else {

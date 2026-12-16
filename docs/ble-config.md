@@ -89,7 +89,8 @@ Opens when:
 
 - **IO0 is held for 3 s** while the firmware runs. (IO0 only selects download mode during reset;
   afterwards it's an ordinary input, low when pressed.)
-- **Automatically**, when WiFi isn't up or MQTT isn't subscribed for 3 minutes in a row. This
+- **Automatically**, when WiFi isn't up or MQTT isn't subscribed for 3 minutes in a row
+  (`ble_auto_open_secs` in `cfg.toml`, default 180; 0 turns auto-open off). This
   covers a changed WiFi password or broker host when the button is out of reach.
 
 Closes when:
