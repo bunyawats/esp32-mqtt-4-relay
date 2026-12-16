@@ -256,7 +256,12 @@ Found on the board:
 On 2026-12-09 the 5-minute idle close passed: a window whose idle time ran out while the broker
 was stopped stayed open, then closed 0.1 s after MQTT resubscribed.
 
-Not yet tested: auto-open after 3 minutes unhealthy, changing
+On 2026-12-16 auto-open passed: with the broker stopped, the window opened (`auto`) 3 min after
+the first MQTT disconnect; `info` from the Mac showed window `auto` and MQTT `disconnected`; the
+board resubscribed 9 s after the broker came back without a reboot, and the window closed exactly
+5 min after the Mac disconnected. Stack headroom after that resubscribe: 10,228 bytes.
+
+Not yet tested: changing
 `mqtt_host`, a long write at the default MTU of 23, the NimBLE host task's stack, and free heap.
 
 With nRF Connect on Android, the first (15-byte) write arrived, but nothing afterwards did, not
