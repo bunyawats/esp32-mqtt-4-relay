@@ -105,7 +105,9 @@ comes from the ESPHome device page and isn't confirmed on this board yet.) The r
 keep working throughout.
 
 Advertising name: `relay-setup-XXXX`, where `XXXX` is the last two bytes of the WiFi MAC (this
-board: `relay-setup-7740`), so two boards can be told apart. The same name is set as the GAP
+board: `relay-setup-7740`), so two boards can be told apart. `ble_name_prefix` in `cfg.toml`
+replaces `relay-setup-` (1-25 printable ASCII characters; NimBLE fits at most 29 bytes of name in
+the scan response). Apps should find the board by the service UUID, not by the name. The same name is set as the GAP
 device name, which a connected client reads (NimBLE's default is `nimble`).
 
 ## GATT interface

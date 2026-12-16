@@ -116,9 +116,24 @@ pub fn parse_passkey(text: &str) -> Result<Option<u32>, &'static str> {
         .map_err(|_| "ble_passkey must be 6 digits")
 }
 
-/// `relay-setup-XXXX` from the last two bytes of the WiFi MAC, so boards can be told apart.
-pub fn device_name(mac: &[u8; 6]) -> String {
-    format!("relay-setup-{:02x}{:02x}", mac[4], mac[5])
+/// Longest `ble_name_prefix`. NimBLE fits at most 29 bytes of name in a scan response, and the
+/// MAC suffix takes 4 of them.
+pub const NAME_PREFIX_MAX: usize = 25;
+
+/// Checks cfg.toml's `ble_name_prefix`: 1-25 printable ASCII characters.
+pub fn parse_name_prefix(prefix: &str) -> Result<&str, &'static str> {
+    if prefix.is_empty() || prefix.len() > NAME_PREFIX_MAX {
+        return Err("ble_name_prefix must be 1-25 characters");
+    }
+    if !prefix.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+        return Err("ble_name_prefix must be printable ASCII");
+    }
+    Ok(prefix)
+}
+
+/// `<prefix>XXXX` from the last two bytes of the WiFi MAC, so boards can be told apart.
+pub fn device_name(prefix: &str, mac: &[u8; 6]) -> String {
+    format!("{prefix}{:02x}{:02x}", mac[4], mac[5])
 }
 
 pub fn mac_string(mac: &[u8; 6]) -> String {
@@ -223,7 +238,18 @@ mod tests {
     #[test]
     fn names_and_macs() {
         let mac = [0x70, 0x4b, 0xca, 0x5b, 0x77, 0x40];
-        assert_eq!(device_name(&mac), "relay-setup-7740");
+        assert_eq!(device_name("relay-setup-", &mac), "relay-setup-7740");
+        assert_eq!(device_name("kitchen-", &mac), "kitchen-7740");
         assert_eq!(mac_string(&mac), "70:4b:ca:5b:77:40");
+    }
+
+    #[test]
+    fn name_prefixes() {
+        assert_eq!(parse_name_prefix("relay-setup-"), Ok("relay-setup-"));
+        assert_eq!(parse_name_prefix(&"a".repeat(25)), Ok("a".repeat(25).as_str()));
+        assert!(parse_name_prefix("").is_err());
+        assert!(parse_name_prefix(&"a".repeat(26)).is_err());
+        assert!(parse_name_prefix("caf\u{e9}-").is_err());
+        assert!(parse_name_prefix("tab\t").is_err());
     }
 }

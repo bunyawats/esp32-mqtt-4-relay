@@ -123,7 +123,8 @@ running board over Bluetooth Low Energy, without rebuilding or reflashing
 1. Set `ble_passkey` in `cfg.toml` to six digits of your own before building. If it's empty,
    Bluetooth configuration is disabled.
 2. Hold the board's **IO0** button for 3 s. The board advertises as `relay-setup-XXXX` (the last
-   four hex digits of its MAC). It also opens this window by itself after 3 minutes without WiFi
+   four hex digits of its MAC; `ble_name_prefix` in `cfg.toml` changes the `relay-setup-`
+   part). It also opens this window by itself after 3 minutes without WiFi
    or MQTT, for when the button is out of reach (`ble_auto_open_secs` in `cfg.toml` sets the
    delay; 0 turns this off).
 3. Connect and pair with the passkey, then write the fields to change. From a Mac:
