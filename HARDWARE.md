@@ -32,7 +32,7 @@ contacts while working on the board.
 |---|---|---|---|
 | Relay 1 (outermost) | 16 | high | `esp32/relay/1` |
 | Relay 2 | 17 | high | `esp32/relay/2` |
-| LED | 23 | high | not yet |
+| LED | 23 | high | BLE configuration window status (`config_window`) |
 | Button | 0 | low when pressed | no (it's the IO0 download-mode button) |
 
 Sources that agree: the ESPHome device page (no `inverted:` on the relays, so active-high),
