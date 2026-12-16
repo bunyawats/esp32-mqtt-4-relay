@@ -246,12 +246,15 @@ Found on the board:
 - **Every merged flash erases the board's bonds** (they're in NVS), but the phone or Mac keeps
   its half. Its next connect fails ("Peer removed pairing information" on macOS) until the user
   forgets the board in the OS Bluetooth settings, then it pairs again with the passkey. The
-  Android app should explain this when pairing fails.
+  Android app should explain this when pairing fails. On 2026-12-16, forgetting the board in
+  macOS's Bluetooth settings did not clear the Mac's stale bond: it kept failing with the same
+  error, while an Android phone paired again without trouble.
 - **A failed connection attempt silently stopped advertising.** esp32-nimble ignores a
   `CONNECT` event with a non-zero status, and NimBLE has already stopped advertising for that
   attempt, so the window stayed open but invisible. `config_window` now checks once a second
   while no client is connected and restarts advertising (`BleConfig::keep_advertising`, which
-  logs `BLE advertising had stopped; restarted it`). Not yet seen firing on the board.
+  logs `BLE advertising had stopped; restarted it`). Seen firing on the board on 2026-12-16,
+  8 s after a Mac with a stale bond failed to connect; the board was visible again afterwards.
 - The button is only watched once `run` starts, after the first WiFi connect attempt (about 5 s
   after power-on); a hold before that is missed. Holding IO0 during power-on enters download
   mode instead.
@@ -264,8 +267,17 @@ the first MQTT disconnect; `info` from the Mac showed window `auto` and MQTT `di
 board resubscribed 9 s after the broker came back without a reboot, and the window closed exactly
 5 min after the Mac disconnected. Stack headroom after that resubscribe: 10,228 bytes.
 
-Not yet tested: changing
-`mqtt_host`, a long write at the default MTU of 23, the NimBLE host task's stack, and free heap.
+Later on 2026-12-16, with firmware `3a7117e` built with `ble_auto_open_secs = 60`:
+
+| Test | Result |
+|---|---|
+| Broker stopped | Window opened (`auto`) 61 s later; the Mac's scan found `relay-setup-7740` |
+| Write `mqtt_host` = `192.168.1.33` (the broker's IP) from the Android app | `saved`; restarted with `Settings (Saved)`, subscribed 6.6 s after the restart |
+| Write `mqtt_host` = `mqtt-broker.local` from the Android app | `saved`; restarted, subscribed 5.3 s after the restart |
+| A wrong `mqtt_host` saved from the app (earlier build, 180 s) | Board couldn't reach the broker; window opened by itself 3 min later, as designed |
+
+Not yet tested: a long write at the default MTU of 23, the NimBLE host task's stack, free heap,
+and a non-default `ble_name_prefix`.
 
 With nRF Connect on Android, the first (15-byte) write arrived, but nothing afterwards did, not
 even an MTU request, until the phone disconnected; the board kept treating the phone as
