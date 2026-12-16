@@ -88,6 +88,7 @@ logged and ignored. A merged-image flash erases NVS. Topics still come straight 
 `ble_passkey` (6 digits) enables the BLE configuration window; empty disables it. Never commit a
 real passkey: it lives only in the gitignored `cfg.toml`. `ble_auto_open_secs` (default 180,
 0 = off) is how long WiFi or MQTT must be down before the window opens by itself.
+`ble_name_prefix` (default `relay-setup-`) plus the MAC's last four hex digits is the BLE name.
 The section name `[esp32-mqtt-relay]` must match the crate name. `topic_status` must not be under
 `topic_relay_prefix/`, because the device subscribes to `<prefix>/+`.
 

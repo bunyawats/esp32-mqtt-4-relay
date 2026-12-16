@@ -56,6 +56,10 @@ pub struct Config {
     /// auto-open off (the IO0 button still works).
     #[default(180)]
     ble_auto_open_secs: u32,
+    /// The board advertises as this prefix plus the last four hex digits of its MAC
+    /// (`relay-setup-7740`). 1-25 printable ASCII characters.
+    #[default("relay-setup-")]
+    ble_name_prefix: &'static str,
 }
 
 // --- Firmware behavior constants ---
@@ -214,6 +218,8 @@ fn main() -> anyhow::Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("cfg.toml {e}; fix cfg.toml and rebuild"))?;
     let passkey = protocol::parse_passkey(CONFIG.ble_passkey)
+        .map_err(|e| anyhow::anyhow!("cfg.toml {e}; fix cfg.toml and rebuild"))?;
+    protocol::parse_name_prefix(CONFIG.ble_name_prefix)
         .map_err(|e| anyhow::anyhow!("cfg.toml {e}; fix cfg.toml and rebuild"))?;
 
     // Past the config checks, any failure restarts the board. esp-idf-sys ignores main's return
@@ -646,7 +652,7 @@ async fn config_window(
     };
     let mac = wifi_mac()?;
     let mac_text = protocol::mac_string(&mac);
-    let name = protocol::device_name(&mac);
+    let name = protocol::device_name(CONFIG.ble_name_prefix, &mac);
     let fw = firmware_version();
     let info = |reason: WindowReason| {
         protocol::info_json(&Info {

@@ -21,3 +21,6 @@ ble_passkey = ""
 # Seconds without WiFi or MQTT before the configuration window opens by itself, so a bad saved
 # setting can be fixed without reaching the button. 0 turns auto-open off (IO0 still works).
 ble_auto_open_secs = 180
+# The board advertises as this prefix plus the last four hex digits of its MAC, e.g.
+# relay-setup-7740. 1-25 printable ASCII characters.
+ble_name_prefix = "relay-setup-"
